@@ -1,80 +1,159 @@
-"""The record that makes a thumbs-down diagnosable.
+"""Versioned production generation-trace contracts.
 
-A rating that identifies only a session tells you a conversation went badly. It
-does not tell you *which* of the two failure modes happened, and they need
-opposite fixes:
-
-* retrieval surfaced the wrong entries -> fix the corpus, the aliases, or routing
-* retrieval was right and generation synthesized badly -> fix the prompt
-
-Distinguishing them after the fact requires the retrieved set, the scores that
-produced it, the prompt version, and the model id, all captured at the moment
-the answer was produced. That is what this module models.
+Trace v1 is retained for historical rows. Trace v2 corrects retrieval-stage,
+model-call, and latency semantics and adds a deliberately minimized evaluation
+context. Analytics must opt in to the versions that support each metric; a v1
+field and a similarly named v2 field are never silently pooled.
 """
 
 from datetime import datetime
 from enum import Enum
 from uuid import UUID
 
-from pydantic import AwareDatetime, Field, NonNegativeFloat, NonNegativeInt
+from pydantic import (
+    AwareDatetime,
+    Field,
+    NonNegativeFloat,
+    NonNegativeInt,
+    PositiveInt,
+)
 
 from app.schemas.base import ContractModel
 from app.schemas.enums import Corner
 
 
+class TraceSchemaVersion(str, Enum):
+    """Telemetry schema with stable metric semantics."""
+
+    V1 = "v1"
+    V2 = "v2"
+
+
 class RetrievalStage(str, Enum):
-    """The three points where the candidate set changes shape."""
+    """Versioned retrieval stages.
+
+    ``hybrid_candidates`` and ``post_rerank`` are v1-only reconstructed stages.
+    The remaining stages are v2 observations emitted by the retrieval layer.
+    """
 
     HYBRID_CANDIDATES = "hybrid_candidates"
     POST_RERANK = "post_rerank"
+    SEMANTIC_CANDIDATES = "semantic_candidates"
+    LEXICAL_CANDIDATES = "lexical_candidates"
+    FUSED_CANDIDATES = "fused_candidates"
+    RERANKED_CANDIDATES = "reranked_candidates"
     FINAL_CONTEXT = "final_context"
 
 
-class TracedRetrievalEntry(ContractModel):
-    """One entry's position and scores at one retrieval stage.
+class RetrievalProvider(str, Enum):
+    """Providers whose score scales must be interpreted separately."""
 
-    Recorded per stage rather than only at the end, because "the reranker
-    demoted the right answer" and "the right answer was never a candidate" look
-    identical in the final set and have completely different fixes.
+    POSTGRES = "postgres"
+    VOYAGE = "voyage"
+    HOSTED = "hosted"
+    LOCAL = "local"
+    DEVELOPMENT = "development"
+
+
+class ModelOperation(str, Enum):
+    """Actual structured-model call sites, independent of model tier."""
+
+    BEHAVIOR_HEALTH_SIGNAL = "behavior_health_signal"
+    HEALTH_INTAKE_EXTRACTION = "health_intake_extraction"
+    BEHAVIOR_GENERATION = "behavior_generation"
+    HEALTH_GENERATION = "health_generation"
+    BEHAVIOR_GROUNDEDNESS = "behavior_groundedness"
+    HEALTH_GROUNDEDNESS = "health_groundedness"
+    SESSION_COMPACTION = "session_compaction"
+    PRODUCTION_EVALUATION = "production_evaluation"
+
+
+class CostCategory(str, Enum):
+    """Disjoint ledgers: offline evaluation cannot consume serving budget."""
+
+    SERVING = "serving"
+    EVALUATION = "evaluation"
+
+
+class TracedRetrievalEntry(ContractModel):
+    """One entry's position and scores at one observed stage.
+
+    Raw scores are meaningful only alongside ``RetrievalConfiguration``. In
+    particular, reranker scores from different providers/models are never
+    assumed to share a scale.
     """
 
-    stage: RetrievalStage = Field(description="Which retrieval stage this row describes.")
-    entry_id: str = Field(min_length=1, description="Corpus entry identifier.")
-    rank: NonNegativeInt = Field(description="Zero-based position within the stage.")
-    lexical: NonNegativeFloat | None = Field(
-        default=None, description="Lexical channel score, when known at this stage."
-    )
-    semantic: NonNegativeFloat | None = Field(
-        default=None, description="Vector channel score, when known at this stage."
-    )
-    rerank: NonNegativeFloat | None = Field(
-        default=None, description="Cross-encoder score, when the reranker ran."
-    )
+    stage: RetrievalStage = Field(description="Observed retrieval stage.")
+    entry_id: str = Field(min_length=1, description="Stable corpus entry id.")
+    rank: NonNegativeInt = Field(description="Zero-based rank within this stage.")
+    lexical: NonNegativeFloat | None = Field(default=None)
+    semantic: NonNegativeFloat | None = Field(default=None)
+    fusion: NonNegativeFloat | None = Field(default=None)
+    rerank: NonNegativeFloat | None = Field(default=None)
 
 
 class RetrievalConsensus(ContractModel):
-    """Which retrieval signals agreed on the winning entry.
+    """Genuine v2 channel agreement, or the historical v1 approximation."""
 
-    Behavior mode selection is decided by signal agreement, not by score
-    magnitude, so "why did this answer come back as general knowledge instead of
-    corpus grounded" is unanswerable without this.
+    top_entry_id: str | None = Field(default=None)
+    semantic_top_entry_id: str | None = Field(default=None)
+    lexical_top_entry_id: str | None = Field(default=None)
+    fused_top_entry_id: str | None = Field(default=None)
+    reranked_top_entry_id: str | None = Field(default=None)
+    semantic_agrees: bool = Field(default=False)
+    lexical_agrees: bool = Field(default=False)
+    rerank_agrees: bool = Field(default=False)
+    coverage_ratio: float | None = Field(default=None, ge=0, le=1)
+
+
+class RetrievalConfiguration(ContractModel):
+    """Configuration required to interpret one retrieval trace reproducibly."""
+
+    version: str = Field(min_length=1, description="Retrieval implementation version.")
+    embedding_provider: RetrievalProvider
+    embedding_model: str = Field(min_length=1)
+    embedding_dimensions: PositiveInt
+    reranker_provider: RetrievalProvider
+    reranker_model: str = Field(min_length=1)
+    semantic_limit: PositiveInt
+    lexical_limit: PositiveInt
+    fusion_limit: PositiveInt
+    final_context_limit: PositiveInt
+    fusion_method: str = Field(min_length=1)
+    fusion_version: str = Field(min_length=1)
+    corpus_content_hash: str | None = Field(default=None)
+
+
+class EvaluationEvidence(ContractModel):
+    """Exact corpus block supplied to generation, with no unrelated entry data."""
+
+    entry_id: str = Field(min_length=1)
+    prompt_text: str = Field(min_length=1)
+    content_sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
+
+
+class EvaluationContextV1(ContractModel):
+    """Minimized, versioned prompt-visible context for reproducible evaluation.
+
+    This contains only information actually supplied to generation: rendered
+    profile facts, retrieved evidence blocks, long-term memory summaries, and
+    current-session context. It deliberately cannot carry auth metadata,
+    account identifiers, media/storage data, credentials, or unused profile
+    fields. It lives on the generation trace and therefore inherits the trace's
+    export, account/cat deletion cascade, and retention window.
     """
 
-    top_entry_id: str | None = Field(
-        default=None, description="Entry the fused ranking placed first."
+    version: str = Field(default="evaluation-context-v1", frozen=True)
+    prompt_visible_context_version: str = Field(min_length=1)
+    profile_facts: list[str] = Field(default_factory=list)
+    retrieved_evidence: list[EvaluationEvidence] = Field(default_factory=list)
+    long_term_memory_context: list[str] = Field(default_factory=list)
+    session_context: list[str] = Field(default_factory=list)
+    evidence_set_sha256: str | None = Field(
+        default=None, pattern=r"^[0-9a-f]{64}$"
     )
-    semantic_agrees: bool = Field(
-        default=False, description="Vector channel also ranked it first."
-    )
-    lexical_agrees: bool = Field(
-        default=False, description="Lexical channel also ranked it first."
-    )
-    rerank_agrees: bool = Field(
-        default=False, description="Cross-encoder also ranked it first."
-    )
-    coverage_ratio: float | None = Field(
-        default=None,
-        description="Deterministic query-term coverage of the winning entry.",
+    corpus_content_hash: str | None = Field(
+        default=None, pattern=r"^[0-9a-f]{64}$"
     )
 
 
@@ -89,109 +168,103 @@ class GroundednessOutcome(str, Enum):
 
 
 class ModelCallTrace(ContractModel):
-    """One model call: which model, what it cost, whether it validated."""
+    """One physical model API attempt.
 
-    purpose: str = Field(min_length=1, description="Call site: fast, behavior, or health.")
-    model: str = Field(min_length=1, description="Exact model identifier used.")
-    prompt_version: str = Field(
-        min_length=1, description="Version of the system prompt at this call site."
+    V2 groups attempts using ``logical_call_id`` and counts retries from distinct
+    ``attempt_no`` values. The legacy ``attempts`` field remains readable for v1
+    rows but is never used as a retry-count metric.
+    """
+
+    purpose: str = Field(min_length=1, description="Legacy model tier label.")
+    operation: ModelOperation | None = Field(default=None)
+    logical_call_id: UUID | None = Field(default=None)
+    attempt_no: PositiveInt | None = Field(default=None)
+    cost_category: CostCategory = Field(default=CostCategory.SERVING)
+    model: str = Field(min_length=1)
+    prompt_version: str = Field(min_length=1)
+    input_tokens: NonNegativeInt = Field(default=0)
+    output_tokens: NonNegativeInt = Field(default=0)
+    cache_read_tokens: NonNegativeInt = Field(default=0)
+    cache_write_tokens: NonNegativeInt = Field(default=0)
+    latency_ms: NonNegativeFloat = Field(default=0.0)
+    validation: str = Field(default="unknown")
+    attempts: NonNegativeInt = Field(
+        default=1, description="Deprecated v1 attempt ordinal; do not aggregate."
     )
-    input_tokens: NonNegativeInt = Field(default=0, description="Billed input tokens.")
-    output_tokens: NonNegativeInt = Field(default=0, description="Billed output tokens.")
-    cache_read_tokens: NonNegativeInt = Field(
-        default=0, description="Tokens served from the prompt cache."
-    )
-    cache_write_tokens: NonNegativeInt = Field(
-        default=0, description="Tokens written to the prompt cache."
-    )
-    latency_ms: NonNegativeFloat = Field(default=0.0, description="Wall time for the call.")
-    validation: str = Field(
-        default="unknown", description="passed, failed, or unknown."
-    )
-    attempts: NonNegativeInt = Field(default=1, description="Requests made, including retries.")
-    cost_usd: float = Field(default=0.0, description="Computed cost for this call.")
+    cost_usd: NonNegativeFloat = Field(default=0.0)
 
 
 class StageLatency(ContractModel):
-    """Where the wall time went. Retrieval and generation degrade differently."""
+    """Versioned latency values with deliberately distinct semantics.
 
-    retrieval_ms: NonNegativeFloat = Field(default=0.0, description="Retrieval time.")
-    generation_ms: NonNegativeFloat = Field(default=0.0, description="Model generation time.")
-    validation_ms: NonNegativeFloat = Field(default=0.0, description="Groundedness time.")
-    total_ms: NonNegativeFloat = Field(default=0.0, description="End-to-end handler time.")
+    The first four fields are retained for v1 reads. V2 metrics use
+    ``orchestration_ms`` and the operation-specific fields. ``request_total_ms``
+    is nullable because it may only be populated by an HTTP-layer timer; it must
+    never be inferred from orchestration time. ``trace_persistence_ms`` measures
+    the best-effort trace write when it can be observed independently.
+    """
+
+    retrieval_ms: NonNegativeFloat = Field(default=0.0)
+    generation_ms: NonNegativeFloat = Field(default=0.0)
+    validation_ms: NonNegativeFloat = Field(default=0.0)
+    total_ms: NonNegativeFloat = Field(default=0.0)
+    orchestration_ms: NonNegativeFloat | None = Field(default=None)
+    request_total_ms: NonNegativeFloat | None = Field(default=None)
+    trace_persistence_ms: NonNegativeFloat | None = Field(default=None)
+    embedding_ms: NonNegativeFloat | None = Field(default=None)
+    semantic_search_ms: NonNegativeFloat | None = Field(default=None)
+    lexical_search_ms: NonNegativeFloat | None = Field(default=None)
+    fusion_ms: NonNegativeFloat | None = Field(default=None)
+    parent_fetch_ms: NonNegativeFloat | None = Field(default=None)
+    reranking_ms: NonNegativeFloat | None = Field(default=None)
+    memory_ms: NonNegativeFloat | None = Field(default=None)
+    health_signal_ms: NonNegativeFloat | None = Field(default=None)
+    intake_extraction_ms: NonNegativeFloat | None = Field(default=None)
+    primary_generation_ms: NonNegativeFloat | None = Field(default=None)
+    regeneration_ms: NonNegativeFloat | None = Field(default=None)
+    groundedness_ms: NonNegativeFloat | None = Field(default=None)
 
 
 class GenerationTrace(ContractModel):
-    """Everything needed to explain one answer, three days later.
+    """Everything needed to explain one answer within the retention window."""
 
-    This record contains user content (the query and the produced answer), so it
-    is subject to account export, the account delete cascade, and a retention
-    window. See `TRACE_RETENTION_DAYS` and `app/ops/traces.py`.
-    """
-
-    generation_id: UUID = Field(description="Server-issued identifier returned to the client.")
+    generation_id: UUID
     cat_id: UUID = Field(description="Cat isolation key.")
-    session_id: UUID = Field(description="Session the exchange belongs to.")
-    corner: Corner = Field(description="Which corner produced this.")
-    created_at: AwareDatetime = Field(description="When the answer was produced.")
+    session_id: UUID
+    corner: Corner
+    created_at: AwareDatetime
+    trace_schema_version: TraceSchemaVersion = Field(default=TraceSchemaVersion.V1)
+    deployment_version: str | None = Field(default=None)
 
-    query: str = Field(default="", description="The user query exactly as sent.")
-    response_text: str = Field(
-        default="",
-        description="The answer as served. Kept here, never in application logs.",
-    )
+    query: str = Field(default="")
+    response_text: str = Field(default="")
+    response_payload: dict[str, object] | None = Field(default=None)
+    evaluation_context: EvaluationContextV1 | None = Field(default=None)
 
-    retrieval: list[TracedRetrievalEntry] = Field(
-        default_factory=list, description="Per-stage retrieval detail."
-    )
-    consensus: RetrievalConsensus = Field(
-        default_factory=RetrievalConsensus, description="Which signals agreed."
-    )
+    retrieval: list[TracedRetrievalEntry] = Field(default_factory=list)
+    consensus: RetrievalConsensus = Field(default_factory=RetrievalConsensus)
+    retrieval_configuration: RetrievalConfiguration | None = Field(default=None)
 
-    answer_mode: str | None = Field(
-        default=None, description="Behavior corner answer mode."
-    )
-    response_kind: str | None = Field(
-        default=None, description="Health corner response kind."
-    )
+    answer_mode: str | None = Field(default=None)
+    response_kind: str | None = Field(default=None)
+    outcome_reason: str | None = Field(default=None)
 
-    model_calls: list[ModelCallTrace] = Field(
-        default_factory=list, description="Every model call made for this answer."
-    )
-    prompt_version: str = Field(
-        default="v1", description="Prompt bundle version for the primary call site."
-    )
+    model_calls: list[ModelCallTrace] = Field(default_factory=list)
+    prompt_version: str = Field(default="v1")
+    model_call_count: NonNegativeInt = Field(default=0)
+    total_input_tokens: NonNegativeInt = Field(default=0)
+    total_output_tokens: NonNegativeInt = Field(default=0)
+    cache_read_tokens: NonNegativeInt = Field(default=0)
+    cache_write_tokens: NonNegativeInt = Field(default=0)
+    cost_usd: NonNegativeFloat = Field(default=0.0)
+    latency: StageLatency = Field(default_factory=StageLatency)
 
-    total_input_tokens: NonNegativeInt = Field(default=0, description="Summed input tokens.")
-    total_output_tokens: NonNegativeInt = Field(default=0, description="Summed output tokens.")
-    cache_read_tokens: NonNegativeInt = Field(default=0, description="Summed cache reads.")
-    cache_write_tokens: NonNegativeInt = Field(default=0, description="Summed cache writes.")
-    cost_usd: float = Field(default=0.0, description="Computed cost for the whole answer.")
-
-    latency: StageLatency = Field(
-        default_factory=StageLatency, description="Per-stage wall time."
-    )
-
-    groundedness: GroundednessOutcome = Field(
-        default=GroundednessOutcome.NOT_APPLICABLE,
-        description="What validation did to the draft.",
-    )
-    red_flag_fired: bool = Field(
-        default=False, description="Whether the deterministic emergency gate matched."
-    )
-    red_flag_rules: list[str] = Field(
-        default_factory=list, description="Which deterministic rules matched."
-    )
-    canned_response_id: str | None = Field(
-        default=None, description="Canned safety response served, when one was."
-    )
-    model_call_count: NonNegativeInt = Field(
-        default=0,
-        description="Model calls made; zero proves the deterministic gate short-circuited.",
-    )
+    groundedness: GroundednessOutcome = Field(default=GroundednessOutcome.NOT_APPLICABLE)
+    red_flag_fired: bool = Field(default=False)
+    red_flag_rules: list[str] = Field(default_factory=list)
+    canned_response_id: str | None = Field(default=None)
 
     def entries_at(self, stage: RetrievalStage) -> list[str]:
-        """Entry ids recorded at one stage, in rank order."""
         return [
             item.entry_id
             for item in sorted(
@@ -203,6 +276,7 @@ class GenerationTrace(ContractModel):
 
 def utc_now() -> datetime:
     """Timezone-aware creation stamp, isolated so tests can freeze it."""
+
     from datetime import timezone
 
     return datetime.now(timezone.utc)

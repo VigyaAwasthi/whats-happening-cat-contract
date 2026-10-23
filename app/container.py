@@ -1,6 +1,9 @@
 """Application composition root for production and zero-cost development."""
 
 from dataclasses import dataclass
+import hashlib
+import json
+from pathlib import Path
 from uuid import UUID
 
 from app.corpus_paths import resolve_corpus_dir
@@ -51,6 +54,7 @@ from app.retrieval.rerank import (
     LocalCrossEncoderReranker,
 )
 from app.runtime_config import RerankerMode, RuntimeMode, RuntimeSettings
+from app.schemas.trace import RetrievalConfiguration, RetrievalProvider
 from app.safety.groundedness import CompositeGroundednessValidator
 from app.safety.red_flags import DeterministicRedFlagChecker
 
@@ -112,6 +116,22 @@ def _build_development(settings: RuntimeSettings) -> ApplicationServices:
     repository.load_facts(corpus_dir / "MASTER_fun_facts.csv")
     memory_repository = InMemoryMemoryRepository()
     embedder = DeterministicEmbeddingProvider(settings.embedding_dimensions)
+    def development_retrieval(corpus_hash: str) -> RetrievalConfiguration:
+        return RetrievalConfiguration(
+            version="retrieval-v2",
+            embedding_provider=RetrievalProvider.DEVELOPMENT,
+            embedding_model="deterministic-token-overlap",
+            embedding_dimensions=settings.embedding_dimensions,
+            reranker_provider=RetrievalProvider.DEVELOPMENT,
+            reranker_model="deterministic-token-overlap",
+            semantic_limit=settings.retrieval_candidate_pool_size,
+            lexical_limit=settings.retrieval_candidate_pool_size,
+            fusion_limit=settings.retrieval_rerank_output_size,
+            final_context_limit=settings.retrieval_final_context_size,
+            fusion_method="deterministic-token-overlap",
+            fusion_version="development-v1",
+            corpus_content_hash=corpus_hash,
+        )
     llm = DevelopmentStructuredClient()
     summarizer = FastMemorySummarizer(llm, settings.anthropic_fast_model)
     memory_writer = CatMemoryService(
@@ -130,13 +150,18 @@ def _build_development(settings: RuntimeSettings) -> ApplicationServices:
         fast_model=settings.anthropic_fast_model,
         health_model=settings.anthropic_health_model,
         vet_retriever=InMemoryVetKnowledgeRetriever(
-            load_health(corpus_dir / "MASTER_health_corpus.csv")
+            load_health(corpus_dir / "MASTER_health_corpus.csv"),
+            final_size=settings.retrieval_final_context_size,
+            trace_configuration=development_retrieval(
+                _file_sha256(corpus_dir / "MASTER_health_corpus.csv")
+            ),
         ),
         memory_retriever=memory_retriever,
         memory_writer=memory_writer,
         red_flags=red_flags,
         groundedness=groundedness,
         traces=traces,
+        deployment_version=settings.deployment_version,
     )
     behavior = BehaviorOrchestrator(
         llm=llm,
@@ -151,13 +176,18 @@ def _build_development(settings: RuntimeSettings) -> ApplicationServices:
             settings.behavior_grounding_min_query_terms
         ),
         behavior_retriever=InMemoryBehaviorKnowledgeRetriever(
-            load_behavior(corpus_dir / "MASTER_behavior_corpus.csv")
+            load_behavior(corpus_dir / "MASTER_behavior_corpus.csv"),
+            final_size=settings.retrieval_final_context_size,
+            trace_configuration=development_retrieval(
+                _file_sha256(corpus_dir / "MASTER_behavior_corpus.csv")
+            ),
         ),
         memory_retriever=memory_retriever,
         memory_writer=memory_writer,
         red_flags=red_flags,
         groundedness=groundedness,
         traces=traces,
+        deployment_version=settings.deployment_version,
     )
     return ApplicationServices(
         settings=settings,
@@ -188,6 +218,32 @@ async def _build_production(settings: RuntimeSettings) -> ApplicationServices:
         if settings.reranker_mode is RerankerMode.HOSTED
         else LocalCrossEncoderReranker(settings.reranker_model)
     )
+    reranker_provider = (
+        RetrievalProvider.HOSTED
+        if settings.reranker_mode is RerankerMode.HOSTED
+        else RetrievalProvider.LOCAL
+    )
+    corpus_hashes = {
+        "health": await _corpus_table_sha256(database, "health_entries"),
+        "behavior": await _corpus_table_sha256(database, "behavior_entries"),
+    }
+
+    def retrieval_configuration(corpus_filename: str) -> RetrievalConfiguration:
+        return RetrievalConfiguration(
+            version="retrieval-v2",
+            embedding_provider=RetrievalProvider.VOYAGE,
+            embedding_model=settings.embedding_model,
+            embedding_dimensions=settings.embedding_dimensions,
+            reranker_provider=reranker_provider,
+            reranker_model=settings.reranker_model,
+            semantic_limit=settings.retrieval_candidate_pool_size,
+            lexical_limit=settings.retrieval_candidate_pool_size,
+            fusion_limit=settings.retrieval_rerank_output_size,
+            final_context_limit=settings.retrieval_final_context_size,
+            fusion_method="reciprocal-rank-fusion",
+            fusion_version="rrf-k60-v1",
+            corpus_content_hash=corpus_hashes[corpus_filename],
+        )
     llm = AnthropicStructuredClient(
         HttpAnthropicTransport(settings.anthropic_api_key.get_secret_value()),
         SpendTracker(
@@ -225,12 +281,16 @@ async def _build_production(settings: RuntimeSettings) -> ApplicationServices:
             rerank_pool_size=settings.retrieval_rerank_output_size,
             final_size=settings.retrieval_final_context_size,
             minimum_rerank_score=settings.retrieval_min_rerank_score,
+            trace_configuration=retrieval_configuration(
+                "health"
+            ),
         ),
         memory_retriever=memory_retriever,
         memory_writer=memory_writer,
         red_flags=red_flags,
         groundedness=groundedness,
         traces=traces,
+        deployment_version=settings.deployment_version,
     )
     behavior = BehaviorOrchestrator(
         llm=llm,
@@ -250,12 +310,16 @@ async def _build_production(settings: RuntimeSettings) -> ApplicationServices:
             reranker,
             rerank_pool_size=settings.retrieval_rerank_output_size,
             final_size=settings.retrieval_final_context_size,
+            trace_configuration=retrieval_configuration(
+                "behavior"
+            ),
         ),
         memory_retriever=memory_retriever,
         memory_writer=memory_writer,
         red_flags=red_flags,
         groundedness=groundedness,
         traces=traces,
+        deployment_version=settings.deployment_version,
     )
     repository = PostgresApplicationRepository(database, traces)
     return ApplicationServices(
@@ -336,3 +400,46 @@ def _model_pricing(settings: RuntimeSettings) -> dict[str, TokenPricing]:
             )
         pricing[model] = rates
     return pricing
+
+
+def build_evaluation_spend_tracker(
+    settings: RuntimeSettings, database: PostgresDatabase
+) -> SpendTracker:
+    """Create the isolated offline-judge budget over the persistent ledger.
+
+    The ``evaluation`` namespace cannot debit the serving ``global`` row. This
+    factory performs no model call and is intentionally not wired into the
+    synchronous application graph.
+    """
+
+    return SpendTracker(
+        cap_usd=settings.evaluation_hard_spend_cap_usd,
+        pricing=_model_pricing(settings),
+        ledger=PostgresSpendLedger(database),
+        window=settings.spend_window.value,
+        warning_ratio=settings.spend_warning_ratio,
+        budget_namespace="evaluation",
+    )
+
+
+def _file_sha256(path: Path) -> str:
+    """Hash the exact corpus file configured for one retrieval pipeline."""
+
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+async def _corpus_table_sha256(
+    database: PostgresDatabase, table: str
+) -> str:
+    """Hash the exact retrievable corpus rows without depending on source CSVs."""
+
+    if table not in {"health_entries", "behavior_entries"}:
+        raise ValueError("unsupported corpus table")
+    rows = await database.fetch_all(
+        f"SELECT to_jsonb(t) - 'embedding' - 'search_vector' AS data "
+        f"FROM {table} AS t ORDER BY id"
+    )
+    payload = json.dumps(
+        [row["data"] for row in rows], sort_keys=True, separators=(",", ":"), default=str
+    )
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()

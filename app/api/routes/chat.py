@@ -4,7 +4,7 @@ import logging
 
 from typing import Annotated
 
-from fastapi import APIRouter, Depends
+from fastapi import APIRouter, Depends, Response
 
 from app.api.dependencies import (
     AuthorizedCat,
@@ -28,16 +28,21 @@ router = APIRouter(prefix="/chat", tags=["chat"])
 @router.post("/behavior", response_model=BehaviorChatResponse)
 async def behavior_chat(
     request: BehaviorChatRequest,
+    response: Response,
     active_cat: Annotated[AuthorizedCat, Depends(require_chat_quota)],
 ) -> BehaviorChatResponse:
     """Return a structured behavior interpretation for one authorized cat."""
     require_matching_cat(request.cat_id, active_cat)
-    return await get_services().behavior.handle(request)
+    result = await get_services().behavior.handle(request)
+    if result.generation_id is not None:
+        response.headers["X-Generation-ID"] = str(result.generation_id)
+    return result
 
 
 @router.post("/health", response_model=HealthChatResponse)
 async def health_chat(
     request: HealthChatRequest,
+    response: Response,
     active_cat: Annotated[AuthorizedCat, Depends(require_chat_quota)],
 ) -> HealthChatResponse:
     """Return a deterministic-gated, retrieval-locked health response."""
@@ -56,4 +61,7 @@ async def health_chat(
             "cat sex lookup failed; using conservative unknown framing cat_id=%s",
             active_cat.cat_id,
         )
-    return await services.health.handle(request, cat_sex=cat_sex)
+    result = await services.health.handle(request, cat_sex=cat_sex)
+    if result.generation_id is not None:
+        response.headers["X-Generation-ID"] = str(result.generation_id)
+    return result

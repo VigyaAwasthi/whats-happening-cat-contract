@@ -1,6 +1,7 @@
 """SQL repository for parallel lexical and semantic retrieval."""
 
 import asyncio
+from contextlib import nullcontext
 from collections.abc import Mapping, Sequence
 from enum import Enum
 from typing import Any
@@ -17,6 +18,7 @@ from app.schemas.enums import (
     ConfidenceLevel,
     UrgencyTier,
 )
+from app.observability.collector import current_trace
 
 
 class CorpusKind(str, Enum):
@@ -58,7 +60,9 @@ class HybridSearchRepository:
     ) -> HybridCandidates:
         vector = None if query_embedding is None else vector_literal(query_embedding)
         semantic, lexical = await asyncio.gather(
-            self._database.fetch_all(
+            _fetch_timed(
+                self._database,
+                "semantic_search_ms",
                 _HEALTH_SEMANTIC_SQL,
                 (
                     vector,
@@ -72,7 +76,9 @@ class HybridSearchRepository:
             )
             if vector is not None
             else _empty_rows(),
-            self._database.fetch_all(
+            _fetch_timed(
+                self._database,
+                "lexical_search_ms",
                 _HEALTH_LEXICAL_SQL,
                 (
                     query,
@@ -102,7 +108,9 @@ class HybridSearchRepository:
     ) -> HybridCandidates:
         vector = None if query_embedding is None else vector_literal(query_embedding)
         semantic, lexical = await asyncio.gather(
-            self._database.fetch_all(
+            _fetch_timed(
+                self._database,
+                "semantic_search_ms",
                 _BEHAVIOR_SEMANTIC_SQL,
                 (
                     vector,
@@ -116,7 +124,9 @@ class HybridSearchRepository:
             )
             if vector is not None
             else _empty_rows(),
-            self._database.fetch_all(
+            _fetch_timed(
+                self._database,
+                "lexical_search_ms",
                 _BEHAVIOR_LEXICAL_SQL,
                 (
                     query,
@@ -180,6 +190,20 @@ def _candidate_scores(rows: list[Row]) -> list[CandidateScore]:
         )
         for row in rows
     ]
+
+
+async def _fetch_timed(
+    database: Database,
+    stage: str,
+    query: str,
+    params: Sequence[object],
+) -> list[Row]:
+    """Time one real SQL retrieval half without affecting its failure behavior."""
+
+    collector = current_trace()
+    timer = collector.stage_timer(stage) if collector is not None else nullcontext()
+    with timer:
+        return await database.fetch_all(query, params)
 
 
 def _health_entry(row: Mapping[str, Any]) -> HealthEntry:

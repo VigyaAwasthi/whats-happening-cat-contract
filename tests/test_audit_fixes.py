@@ -22,6 +22,7 @@ from app.orchestration.health import (
 )
 from app.schemas.enums import TriageResponseKind, UrgencyTier
 from app.schemas.llm import Claim, SymptomIntake, TriageResult
+from app.schemas.trace import ModelOperation
 
 
 class CountingTransport:
@@ -100,6 +101,8 @@ async def test_spend_cap_refuses_before_messages_api_call() -> None:
         SymptomIntake,
         model="fast",
         purpose=ModelPurpose.FAST,
+        operation=ModelOperation.HEALTH_INTAKE_EXTRACTION,
+        prompt_version="fast-v1",
         system_prompt="rules",
         cache_context="",
         user_prompt="symptoms",

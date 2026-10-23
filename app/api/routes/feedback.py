@@ -5,7 +5,6 @@ the trace that explains the answer. It is editable (re-submitting for the same
 generation replaces the rating) and revocable (DELETE removes it).
 """
 
-import logging
 from typing import Annotated
 from uuid import UUID
 
@@ -20,8 +19,6 @@ from app.schemas.api import (
     FeedbackRequest,
     FeedbackResponse,
 )
-
-logger = logging.getLogger(__name__)
 
 router = APIRouter(tags=["feedback"])
 
@@ -57,24 +54,35 @@ async def submit_feedback(
         # trace is the join key into user content, so its scope is enforced here
         # rather than trusted from the client.
         trace = await services.traces.get(request.generation_id)
-        if trace is not None and trace.cat_id != request.cat_id:
+        if trace is not None and (
+            trace.cat_id != request.cat_id
+            or trace.session_id != request.session_id
+            or trace.corner is not request.corner
+        ):
             raise ApplicationError(
                 status.HTTP_403_FORBIDDEN,
                 APIErrorResponse(
                     code=APIErrorCode.CAT_SCOPE_MISMATCH,
-                    message="That response belongs to a different cat.",
+                    message=(
+                        "That response does not match the submitted cat, session, "
+                        "and corner."
+                    ),
                     retryable=False,
                 ),
             )
         if trace is None:
-            # The trace write may have failed, or retention may have pruned it.
-            # Preserve the rating as explicitly untraceable instead of sending
-            # an unknown foreign key to PostgreSQL.
-            logger.info(
-                "feedback references an unknown generation generation_id=%s",
-                request.generation_id,
+            # Historical rows and old clients may legitimately have a NULL
+            # generation id. A new client-supplied id, however, must be
+            # verifiable rather than silently detached from the answer it says
+            # it rates.
+            raise ApplicationError(
+                status.HTTP_404_NOT_FOUND,
+                APIErrorResponse(
+                    code=APIErrorCode.NOT_FOUND,
+                    message="That generated response is no longer available.",
+                    retryable=False,
+                ),
             )
-            write_request = request.model_copy(update={"generation_id": None})
 
     return FeedbackResponse(
         feedback=await services.repository.write_feedback(write_request)

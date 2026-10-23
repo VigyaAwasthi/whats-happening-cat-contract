@@ -42,6 +42,18 @@ _PLACEHOLDER_MARKERS: tuple[str, ...] = (
 )
 
 
+def _immutable_deployment_version() -> str:
+    """Prefer immutable identifiers injected by the build platform."""
+
+    return (
+        os.getenv("DEPLOYMENT_VERSION")
+        or os.getenv("RAILWAY_GIT_COMMIT_SHA")
+        or os.getenv("VERCEL_GIT_COMMIT_SHA")
+        or os.getenv("GITHUB_SHA")
+        or "development"
+    )
+
+
 class RuntimeMode(str, Enum):
     """Runtime backing mode."""
 
@@ -93,6 +105,24 @@ class RuntimeSettings(Settings):
         min_length=1,
         description="Strong model identifier for health triage.",
     )
+    production_evaluation_model: str = Field(
+        default="claude-haiku-4-5-20251001",
+        min_length=1,
+        description="Offline production-evaluation judge model.",
+    )
+    evaluation_hard_spend_cap_usd: Decimal = Field(
+        default=Decimal("1"),
+        gt=0,
+        description="Separate monthly cap that cannot consume serving budget.",
+    )
+    evaluation_sample_corpus_grounded_rate: float = Field(
+        default=0.10, ge=0, le=1
+    )
+    evaluation_sample_general_knowledge_rate: float = Field(
+        default=0.05, ge=0, le=1
+    )
+    evaluation_random_control_rate: float = Field(default=0.02, ge=0, le=1)
+    evaluation_sampling_seed: int = Field(default=1729, ge=0)
     reranker_mode: RerankerMode = Field(
         default=RerankerMode.LOCAL, description="Hosted or local reranker selection."
     )
@@ -213,6 +243,11 @@ class RuntimeSettings(Settings):
             "user's query and the answer served, so they are not kept forever."
         ),
     )
+    deployment_version: str = Field(
+        default_factory=_immutable_deployment_version,
+        min_length=1,
+        description="Immutable build/release identifier recorded on v2 traces.",
+    )
     supabase_email_redirect_url: str = Field(
         default="http://localhost:3000/auth/confirmed",
         min_length=1,
@@ -284,6 +319,14 @@ class RuntimeSettings(Settings):
                     "the same Anthropic model id cannot have conflicting tier prices"
                 )
             rates_by_model[model] = rates
+        if (
+            self.runtime_mode is RuntimeMode.PRODUCTION
+            and self.production_evaluation_model not in rates_by_model
+        ):
+            raise ValueError(
+                "production evaluation model must reuse a configured model with "
+                "explicit token and cache pricing"
+            )
         return self
 
     @model_validator(mode="after")
@@ -301,6 +344,7 @@ class RuntimeSettings(Settings):
             "ANTHROPIC_FAST_MODEL": self.anthropic_fast_model,
             "ANTHROPIC_BEHAVIOR_MODEL": self.anthropic_behavior_model,
             "ANTHROPIC_HEALTH_MODEL": self.anthropic_health_model,
+            "PRODUCTION_EVALUATION_MODEL": self.production_evaluation_model,
         }
         unreviewed = sorted(
             f"{name}={model!r}"
@@ -349,6 +393,7 @@ class RuntimeSettings(Settings):
             "ANTHROPIC_API_KEY": self.anthropic_api_key.get_secret_value(),
             "VOYAGE_API_KEY": self.voyage_api_key.get_secret_value(),
             "SUPABASE_EMAIL_REDIRECT_URL": self.supabase_email_redirect_url,
+            "DEPLOYMENT_VERSION": self.deployment_version,
         }
         if self.reranker_mode is RerankerMode.HOSTED:
             required["RERANKER_API_KEY"] = self.reranker_api_key.get_secret_value()

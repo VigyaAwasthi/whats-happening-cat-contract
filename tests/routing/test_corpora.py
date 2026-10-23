@@ -18,6 +18,7 @@ from app.schemas.llm import (
     BehaviorInterpretation,
     HealthSignalCheck,
 )
+from app.schemas.trace import ModelOperation
 from app.schemas.memory import MemoryResult
 from app.tools.contracts import (
     BehaviorKnowledgeRetrieverOutput,
@@ -193,6 +194,8 @@ async def test_boundary_inputs_record_current_classification(
         HealthSignalCheck,
         model="development-fast",
         purpose=ModelPurpose.FAST,
+        operation=ModelOperation.BEHAVIOR_HEALTH_SIGNAL,
+        prompt_version="fast-v1",
         system_prompt="routing boundary observation",
         cache_context="",
         user_prompt=message,

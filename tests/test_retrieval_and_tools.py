@@ -8,6 +8,7 @@ from app.ingestion.embeddings import DeterministicEmbeddingProvider
 from app.orchestration.health import _dispose_health_draft, _format_health_source
 from app.retrieval.knowledge import (
     PostgresVetKnowledgeRetriever,
+    _FusionScore,
     _rerank_behavior,
     infer_body_systems,
 )
@@ -91,14 +92,21 @@ async def test_successful_rerank_can_reject_every_irrelevant_parent() -> None:
 
 async def test_behavior_rerank_preserves_valid_low_score_winner() -> None:
     entry = next(item for item in BEHAVIOR if item.id == "kneading")
-    ranked, error = await _rerank_behavior(
+    ranked, rerank_result, error = await _rerank_behavior(
         "she only kneads on one blanket",
         [entry],
-        {entry.id: (0.8, 0.0)},
+        {
+            entry.id: _FusionScore(
+                semantic=0.8,
+                lexical=0.0,
+                fusion=1 / 61,
+            )
+        },
         LowScoreReranker(),
         final_size=5,
     )
     assert error is None
+    assert rerank_result.items[0].score == 0.0015
     assert [item.entry_id for item in ranked] == ["kneading"]
     assert ranked[0].scores.rerank == 0.0015
 

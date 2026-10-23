@@ -5,6 +5,12 @@ from collections.abc import Sequence
 from typing import TypeVar
 
 from app.schemas.corpora import BehaviorEntry, CorporaEntryBase, HealthEntry
+from app.observability.collector import current_trace
+from app.schemas.trace import (
+    RetrievalConfiguration,
+    RetrievalConsensus,
+    RetrievalStage,
+)
 from app.tools.contracts import (
     BehaviorKnowledgeRetriever,
     BehaviorKnowledgeRetrieverInput,
@@ -23,9 +29,15 @@ CorpusEntryT = TypeVar("CorpusEntryT", bound=CorporaEntryBase)
 class InMemoryVetKnowledgeRetriever(VetKnowledgeRetriever):
     """Token-overlap development retriever over validated health parents."""
 
-    def __init__(self, entries: list[HealthEntry], final_size: int = 5) -> None:
+    def __init__(
+        self,
+        entries: list[HealthEntry],
+        final_size: int = 5,
+        trace_configuration: RetrievalConfiguration | None = None,
+    ) -> None:
         self._entries = entries
         self._limit = final_size
+        self._trace_configuration = trace_configuration
 
     async def retrieve(
         self, request: VetKnowledgeRetrieverInput
@@ -43,6 +55,7 @@ class InMemoryVetKnowledgeRetriever(VetKnowledgeRetriever):
             )
         ]
         ranked = _rank(request.query, filtered)
+        _trace_development_ranking(ranked, self._trace_configuration)
         return VetKnowledgeRetrieverOutput(
             entries=[
                 RankedHealthEntry(
@@ -60,9 +73,15 @@ class InMemoryVetKnowledgeRetriever(VetKnowledgeRetriever):
 class InMemoryBehaviorKnowledgeRetriever(BehaviorKnowledgeRetriever):
     """Token-overlap development retriever over validated behavior parents."""
 
-    def __init__(self, entries: list[BehaviorEntry], final_size: int = 5) -> None:
+    def __init__(
+        self,
+        entries: list[BehaviorEntry],
+        final_size: int = 5,
+        trace_configuration: RetrievalConfiguration | None = None,
+    ) -> None:
         self._entries = entries
         self._limit = final_size
+        self._trace_configuration = trace_configuration
 
     async def retrieve(
         self, request: BehaviorKnowledgeRetrieverInput
@@ -80,6 +99,7 @@ class InMemoryBehaviorKnowledgeRetriever(BehaviorKnowledgeRetriever):
             )
         ]
         ranked = _rank(request.query, filtered)
+        _trace_development_ranking(ranked, self._trace_configuration)
         return BehaviorKnowledgeRetrieverOutput(
             entries=[
                 RankedBehaviorEntry(
@@ -112,3 +132,34 @@ def _rank(
 
 def _terms(text: str) -> set[str]:
     return set(re.findall(r"[a-z0-9]+", text.casefold()))
+
+
+def _trace_development_ranking(
+    ranked: Sequence[tuple[float, CorpusEntryT]],
+    configuration: RetrievalConfiguration | None,
+) -> None:
+    """Record actual deterministic development stages at the retriever boundary."""
+
+    collector = current_trace()
+    if collector is None:
+        return
+    if configuration is not None:
+        collector.set_retrieval_configuration(configuration)
+    rows = [(entry.id, score, score, score, score) for score, entry in ranked]
+    collector.record_stage(RetrievalStage.SEMANTIC_CANDIDATES, rows)
+    collector.record_stage(RetrievalStage.LEXICAL_CANDIDATES, rows)
+    collector.record_stage(RetrievalStage.FUSED_CANDIDATES, rows)
+    collector.record_stage(RetrievalStage.RERANKED_CANDIDATES, rows)
+    top = ranked[0][1].id if ranked else None
+    collector.set_consensus(
+        RetrievalConsensus(
+            top_entry_id=top,
+            semantic_top_entry_id=top,
+            lexical_top_entry_id=top,
+            fused_top_entry_id=top,
+            reranked_top_entry_id=top,
+            semantic_agrees=top is not None,
+            lexical_agrees=top is not None,
+            rerank_agrees=top is not None,
+        )
+    )

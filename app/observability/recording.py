@@ -5,11 +5,12 @@ did before tracing existed: one call per stage, no bookkeeping inline.
 """
 
 import logging
+import hashlib
 from collections.abc import Sequence
 from typing import Protocol
 
 from app.observability.collector import current_trace
-from app.schemas.trace import RetrievalConsensus, RetrievalStage
+from app.schemas.trace import EvaluationContextV1, EvaluationEvidence, RetrievalStage
 
 logger = logging.getLogger(__name__)
 
@@ -24,38 +25,15 @@ class _Scored(Protocol):
 
 
 def record_retrieval_stages(entries: Sequence[object]) -> None:
-    """Record what retrieval produced, at every stage it can be observed.
+    """Deprecated v1 helper retained as an explicit no-op.
 
-    The retriever returns one ranked list, but it carries all three signals per
-    entry, so the stages can be reconstructed from it:
-
-    * ``hybrid_candidates`` - everything fusion produced, ordered as returned
-    * ``post_rerank`` - the subset the cross-encoder scored, in its order
-    * ``final_context`` - what was actually put in front of the model
-
-    A retriever that skipped reranking (the reranker errored, or the
-    development retriever) simply has no rerank scores, and the post-rerank
-    stage is recorded empty rather than faked.
+    Reconstructing earlier stages from the final list made v1 analytics look
+    more precise than the data allowed. V2 retrieval stages are emitted only by
+    the retrieval layer. Keeping this symbol avoids breaking third-party/test
+    imports while making it impossible to manufacture v2 stages accidentally.
     """
-    collector = current_trace()
-    if collector is None:
-        return
-    try:
-        rows = [
-            (
-                str(getattr(entry, "entry_id")),
-                _score(entry, "lexical"),
-                _score(entry, "semantic"),
-                _score(entry, "rerank"),
-            )
-            for entry in entries
-        ]
-        collector.record_stage(RetrievalStage.HYBRID_CANDIDATES, rows)
-        reranked = [row for row in rows if row[3] is not None]
-        if reranked:
-            collector.record_stage(RetrievalStage.POST_RERANK, reranked)
-    except Exception:  # pragma: no cover - observability must not break requests
-        logger.debug("generation trace: retrieval stages not recorded", exc_info=True)
+
+    del entries
 
 
 def record_final_context(entries: Sequence[object]) -> None:
@@ -71,6 +49,7 @@ def record_final_context(entries: Sequence[object]) -> None:
                     str(getattr(entry, "entry_id")),
                     _score(entry, "lexical"),
                     _score(entry, "semantic"),
+                    None,
                     _score(entry, "rerank"),
                 )
                 for entry in entries
@@ -80,45 +59,67 @@ def record_final_context(entries: Sequence[object]) -> None:
         logger.debug("generation trace: final context not recorded", exc_info=True)
 
 
+def record_evaluation_context(
+    *,
+    prompt_visible_context_version: str,
+    evidence: Sequence[tuple[str, str]],
+    profile_facts: Sequence[str],
+    long_term_memory_context: Sequence[str],
+    session_context: Sequence[str],
+) -> None:
+    """Persist only the exact context components supplied to generation."""
+
+    collector = current_trace()
+    if collector is None:
+        return
+    try:
+        evidence_rows = [
+            EvaluationEvidence(
+                entry_id=entry_id,
+                prompt_text=prompt_text,
+                content_sha256=hashlib.sha256(prompt_text.encode("utf-8")).hexdigest(),
+            )
+            for entry_id, prompt_text in evidence
+        ]
+        joined = "\n\n".join(
+            f"{item.entry_id}\n{item.prompt_text}" for item in evidence_rows
+        )
+        collector.set_evaluation_context(
+            EvaluationContextV1(
+                prompt_visible_context_version=prompt_visible_context_version,
+                profile_facts=list(profile_facts),
+                retrieved_evidence=evidence_rows,
+                long_term_memory_context=list(long_term_memory_context),
+                session_context=list(session_context),
+                evidence_set_sha256=(
+                    hashlib.sha256(joined.encode("utf-8")).hexdigest()
+                    if joined
+                    else None
+                ),
+                corpus_content_hash=(
+                    collector.corpus_content_hash
+                ),
+            )
+        )
+    except Exception:  # pragma: no cover
+        logger.debug("generation trace: evaluation context not recorded", exc_info=True)
+
+
 def record_consensus(
     entries: Sequence[object], *, coverage_ratio: float | None = None
 ) -> None:
-    """Record which retrieval signals picked the same winner.
+    """Attach deterministic coverage without reconstructing channel leaders.
 
-    Mode selection turns on agreement between channels rather than on score
-    magnitude, so without this a "why was this general_knowledge and not
-    corpus_grounded" question has no answer in the trace.
+    Genuine channel leaders are captured inside the retrieval layer. ``entries``
+    remains in the signature for backward compatibility and is intentionally
+    ignored.
     """
     collector = current_trace()
     if collector is None:
         return
     try:
-        if not entries:
-            collector.set_consensus(RetrievalConsensus(coverage_ratio=coverage_ratio))
-            return
-        top = entries[0]
-        top_id = str(getattr(top, "entry_id"))
-
-        def leader(channel: str) -> str | None:
-            scored = [
-                (entry, _score(entry, channel))
-                for entry in entries
-                if _score(entry, channel) is not None
-            ]
-            if not scored:
-                return None
-            best = max(scored, key=lambda pair: (pair[1], str(getattr(pair[0], "entry_id"))))
-            return str(getattr(best[0], "entry_id"))
-
-        collector.set_consensus(
-            RetrievalConsensus(
-                top_entry_id=top_id,
-                semantic_agrees=leader("semantic") == top_id,
-                lexical_agrees=leader("lexical") == top_id,
-                rerank_agrees=leader("rerank") == top_id,
-                coverage_ratio=coverage_ratio,
-            )
-        )
+        del entries
+        collector.set_consensus_coverage(coverage_ratio)
     except Exception:  # pragma: no cover
         logger.debug("generation trace: consensus not recorded", exc_info=True)
 

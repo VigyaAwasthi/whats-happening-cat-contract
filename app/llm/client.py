@@ -9,6 +9,7 @@ from datetime import datetime, timezone
 from decimal import Decimal
 from enum import Enum
 from typing import Any, Generic, Protocol, TypeVar
+from uuid import UUID, uuid4
 
 import httpx
 from pydantic import Field, PositiveInt, model_validator
@@ -34,6 +35,7 @@ from app.schemas.enums import (
     UrgencyTier,
     VomitingFrequency,
 )
+from app.schemas.trace import CostCategory, ModelCallTrace, ModelOperation
 from app.tools.contracts import ToolError
 
 logger = logging.getLogger(__name__)
@@ -54,6 +56,7 @@ class StructuredCallResult(ContractModel, Generic[T]):
     value: T | None = Field(default=None, description="Validated structured output.")
     error: ToolError | None = Field(default=None, description="Typed call failure.")
     attempts: PositiveInt = Field(default=1, description="Requests attempted.")
+    model_calls: list[ModelCallTrace] = Field(default_factory=list)
 
     @model_validator(mode="after")
     def one_outcome(self) -> "StructuredCallResult[T]":
@@ -71,6 +74,8 @@ class StructuredLLMClient(Protocol):
         *,
         model: str,
         purpose: ModelPurpose,
+        operation: ModelOperation,
+        prompt_version: str,
         system_prompt: str,
         cache_context: str,
         user_prompt: str,
@@ -147,7 +152,9 @@ MONTHLY_WINDOW = "monthly"
 LIFETIME_WINDOW = "lifetime"
 
 
-def spend_budget_key(window: str, *, now: datetime | None = None) -> str:
+def spend_budget_key(
+    window: str, *, namespace: str = "global", now: datetime | None = None
+) -> str:
     """Return the ledger row a spend window is accounted against.
 
     The window is encoded in the key itself, so a new period simply starts
@@ -160,8 +167,8 @@ def spend_budget_key(window: str, *, now: datetime | None = None) -> str:
     """
     moment = now or datetime.now(timezone.utc)
     if window == MONTHLY_WINDOW:
-        return f"global:{moment.astimezone(timezone.utc):%Y-%m}"
-    return "global"
+        return f"{namespace}:{moment.astimezone(timezone.utc):%Y-%m}"
+    return namespace
 
 
 @dataclass(frozen=True)
@@ -279,11 +286,13 @@ class SpendTracker:
         ledger: SpendLedger | None = None,
         window: str = LIFETIME_WINDOW,
         warning_ratio: float = 0.8,
+        budget_namespace: str = "global",
     ) -> None:
         self._cap = cap_usd
         self._pricing = dict(pricing)
         self._ledger = ledger or InMemorySpendLedger()
         self._window = window
+        self._budget_namespace = budget_namespace
         self._warning_threshold = cap_usd * Decimal(str(warning_ratio))
         self._last_known_total = Decimal("0")
         self._warned_for_key: str | None = None
@@ -291,7 +300,7 @@ class SpendTracker:
     @property
     def budget_key(self) -> str:
         """The ledger row the current instant accounts against."""
-        return spend_budget_key(self._window)
+        return spend_budget_key(self._window, namespace=self._budget_namespace)
 
     async def reserve(
         self, model: str, exact_input: int, max_output: int
@@ -414,10 +423,15 @@ class AnthropicStructuredClient:
     """Schema-constrained Anthropic client; validation retries once then closes."""
 
     def __init__(
-        self, transport: AnthropicTransport, spend_tracker: SpendTracker
+        self,
+        transport: AnthropicTransport,
+        spend_tracker: SpendTracker,
+        *,
+        cost_category: CostCategory = CostCategory.SERVING,
     ) -> None:
         self._transport = transport
         self._spend = spend_tracker
+        self._cost_category = cost_category
 
     async def generate(
         self,
@@ -425,6 +439,8 @@ class AnthropicStructuredClient:
         *,
         model: str,
         purpose: ModelPurpose,
+        operation: ModelOperation,
+        prompt_version: str,
         system_prompt: str,
         cache_context: str,
         user_prompt: str,
@@ -466,6 +482,8 @@ class AnthropicStructuredClient:
         actual_output = 0
         cache_write_input = 0
         cache_read_input = 0
+        logical_call_id = uuid4()
+        call_traces: list[ModelCallTrace] = []
         for attempt in range(1, 3):
             started = time.perf_counter()
             validation_outcome = "failed"
@@ -501,16 +519,24 @@ class AnthropicStructuredClient:
                     cache_write_input,
                     cache_read_input,
                 )
-                _log_call(
-                    model,
-                    purpose,
-                    started,
-                    usage,
-                    validation_outcome,
-                    attempt,
-                    self._spend.pricing_for(model),
+                call_traces.append(
+                    _log_call(
+                        model,
+                        purpose,
+                        operation,
+                        logical_call_id,
+                        started,
+                        usage,
+                        validation_outcome,
+                        attempt,
+                        self._spend.pricing_for(model),
+                        prompt_version,
+                        self._cost_category,
+                    )
                 )
-                return StructuredCallResult(value=value, attempts=attempt)
+                return StructuredCallResult(
+                    value=value, attempts=attempt, model_calls=call_traces
+                )
             except (
                 httpx.HTTPError,
                 KeyError,
@@ -518,14 +544,20 @@ class AnthropicStructuredClient:
                 ValueError,
             ) as exc:
                 last_error = str(exc)
-                _log_call(
-                    model,
-                    purpose,
-                    started,
-                    response.get("usage", {}),
-                    validation_outcome,
-                    attempt,
-                    self._spend.pricing_for(model),
+                call_traces.append(
+                    _log_call(
+                        model,
+                        purpose,
+                        operation,
+                        logical_call_id,
+                        started,
+                        response.get("usage", {}),
+                        validation_outcome,
+                        attempt,
+                        self._spend.pricing_for(model),
+                        prompt_version,
+                        self._cost_category,
+                    )
                 )
 
         await _reconcile_spend_safely(
@@ -544,6 +576,7 @@ class AnthropicStructuredClient:
                 retryable=False,
             ),
             attempts=2,
+            model_calls=call_traces,
         )
 
 
@@ -559,6 +592,8 @@ class DevelopmentStructuredClient:
         *,
         model: str,
         purpose: ModelPurpose,
+        operation: ModelOperation,
+        prompt_version: str,
         system_prompt: str,
         cache_context: str,
         user_prompt: str,
@@ -570,15 +605,18 @@ class DevelopmentStructuredClient:
         value = _development_value(output_type, user_prompt, cache_context)
         # Recorded so trace shape, model-call counts, and the "no model call"
         # safety assertions are exercised by the zero-cost development path too.
-        _record_call_on_trace(
+        call_trace = _record_call_on_trace(
             model,
             purpose,
+            operation,
+            uuid4(),
             (time.perf_counter() - started) * 1000,
             {},
             "passed" if value is not None else "failed",
             1,
             None,
-            "development",
+            prompt_version,
+            CostCategory.SERVING,
         )
         if value is None:
             return StructuredCallResult(
@@ -588,7 +626,7 @@ class DevelopmentStructuredClient:
                     retryable=False,
                 )
             )
-        return StructuredCallResult(value=value)
+        return StructuredCallResult(value=value, model_calls=[call_trace])
 
 
 def _payload(
@@ -654,23 +692,36 @@ async def _reconcile_spend_safely(
 def _log_call(
     model: str,
     purpose: ModelPurpose,
+    operation: ModelOperation,
+    logical_call_id: UUID,
     started: float,
     usage: dict[str, Any],
     validation: str,
     attempt: int,
-    pricing: TokenPricing | None = None,
-    prompt_version: str = "v1",
-) -> None:
+    pricing: TokenPricing | None,
+    prompt_version: str,
+    cost_category: CostCategory,
+) -> ModelCallTrace:
     latency_ms = (time.perf_counter() - started) * 1000
-    _record_call_on_trace(
-        model, purpose, latency_ms, usage, validation, attempt, pricing, prompt_version
+    trace = _record_call_on_trace(
+        model,
+        purpose,
+        operation,
+        logical_call_id,
+        latency_ms,
+        usage,
+        validation,
+        attempt,
+        pricing,
+        prompt_version,
+        cost_category,
     )
     logger.info(
-        "llm_call model=%s purpose=%s latency_ms=%.1f input_tokens=%s "
+        "llm_call model=%s operation=%s latency_ms=%.1f input_tokens=%s "
         "output_tokens=%s cache_read=%s cache_creation=%s validation=%s attempt=%s",
         model,
-        purpose.value,
-        (time.perf_counter() - started) * 1000,
+        operation.value,
+        latency_ms,
         usage.get("input_tokens", 0),
         usage.get("output_tokens", 0),
         usage.get("cache_read_input_tokens", 0),
@@ -678,61 +729,63 @@ def _log_call(
         validation,
         attempt,
     )
+    return trace
 
 
 def _record_call_on_trace(
     model: str,
     purpose: ModelPurpose,
+    operation: ModelOperation,
+    logical_call_id: UUID,
     latency_ms: float,
     usage: dict[str, Any],
     validation: str,
     attempt: int,
     pricing: TokenPricing | None,
     prompt_version: str,
-) -> None:
-    """Attach this call to the in-flight generation trace, if there is one.
+    cost_category: CostCategory,
+) -> ModelCallTrace:
+    """Build one physical-attempt record and attach it to an active serving trace."""
 
-    Tracing is observational: a fault here must never disturb the answer, so
-    every failure is swallowed. Imported lazily to keep the model client free of
-    an import-time dependency on the observability package.
-    """
+    input_tokens = int(usage.get("input_tokens", 0) or 0)
+    output_tokens = int(usage.get("output_tokens", 0) or 0)
+    cache_read = int(usage.get("cache_read_input_tokens", 0) or 0)
+    cache_write = int(usage.get("cache_creation_input_tokens", 0) or 0)
+    cost = Decimal("0")
+    if pricing is not None:
+        million = Decimal(1_000_000)
+        cost = (
+            Decimal(input_tokens) * pricing.input_per_million_usd
+            + Decimal(output_tokens) * pricing.output_per_million_usd
+            + Decimal(cache_read) * pricing.cache_read_per_million_usd
+            + Decimal(cache_write) * pricing.cache_write_per_million_usd
+        ) / million
+    trace = ModelCallTrace(
+        purpose=purpose.value,
+        operation=operation,
+        logical_call_id=logical_call_id,
+        attempt_no=attempt,
+        cost_category=cost_category,
+        model=model,
+        prompt_version=prompt_version,
+        input_tokens=input_tokens,
+        output_tokens=output_tokens,
+        cache_read_tokens=cache_read,
+        cache_write_tokens=cache_write,
+        latency_ms=max(0.0, latency_ms),
+        validation=validation,
+        attempts=attempt,
+        cost_usd=float(cost),
+    )
     try:
         from app.observability.collector import current_trace
-        from app.schemas.trace import ModelCallTrace
 
         collector = current_trace()
-        if collector is None:
-            return
-        input_tokens = int(usage.get("input_tokens", 0) or 0)
-        output_tokens = int(usage.get("output_tokens", 0) or 0)
-        cache_read = int(usage.get("cache_read_input_tokens", 0) or 0)
-        cache_write = int(usage.get("cache_creation_input_tokens", 0) or 0)
-        cost = Decimal("0")
-        if pricing is not None:
-            million = Decimal(1_000_000)
-            cost = (
-                Decimal(input_tokens) * pricing.input_per_million_usd
-                + Decimal(output_tokens) * pricing.output_per_million_usd
-                + Decimal(cache_read) * pricing.cache_read_per_million_usd
-                + Decimal(cache_write) * pricing.cache_write_per_million_usd
-            ) / million
-        collector.record_model_call(
-            ModelCallTrace(
-                purpose=purpose.value,
-                model=model,
-                prompt_version=prompt_version,
-                input_tokens=input_tokens,
-                output_tokens=output_tokens,
-                cache_read_tokens=cache_read,
-                cache_write_tokens=cache_write,
-                latency_ms=max(0.0, latency_ms),
-                validation=validation,
-                attempts=attempt,
-                cost_usd=float(cost),
-            )
-        )
-    except Exception:  # pragma: no cover - observability must not break requests
+        if collector is not None and cost_category is CostCategory.SERVING:
+            collector.record_model_call(trace)
+    except Exception:  # pragma: no cover - observability must not break inference
         logger.debug("generation trace: model call not recorded", exc_info=True)
+    return trace
 
 
 def _development_value(

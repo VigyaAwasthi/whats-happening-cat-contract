@@ -31,7 +31,12 @@ jobs:
       - name: Install test dependencies
         run: python -m pip install -e ".[test]"
       - name: Run portable routing and evaluation regressions
-        run: python -B -m pytest -p no:cacheprovider tests/routing tests/test_evaluation.py
+        run: >-
+          python -B -m pytest -p no:cacheprovider
+          tests/routing
+          tests/test_evaluation.py
+          tests/test_generation_tracing.py
+          tests/test_production_observability.py
       - name: Run deployment-hardening contracts
         # Explicitly isolated from any ambient .env so the config guards are
         # asserted against the values the test passes, not the runner's.

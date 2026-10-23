@@ -20,6 +20,10 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
+observability-dashboard = [
+    "plotly==6.9.0",
+    "streamlit==1.60.0",
+]
 local-reranker = [
     "sentence-transformers==5.1.0",
 ]

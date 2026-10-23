@@ -190,7 +190,7 @@ async def run_golden(services: Any) -> list[CaseResult]:
         assert response is not None
         trace = await services.traces.get(response.generation_id)
         retrieved = (
-            trace.entries_at(RetrievalStage.HYBRID_CANDIDATES) if trace else []
+            trace.entries_at(RetrievalStage.FUSED_CANDIDATES) if trace else []
         )
         expected = list(case.get("expect_retrieved") or [])
 

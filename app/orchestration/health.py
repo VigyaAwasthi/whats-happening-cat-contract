@@ -9,16 +9,21 @@ from uuid import UUID
 
 from app.llm.client import ModelPurpose, StructuredLLMClient
 from app.memory.service import CatMemoryService
-from app.observability.collector import TraceCollector, current_trace, trace_scope
+from app.observability.collector import (
+    TraceCollector,
+    current_trace,
+    timed_awaitable,
+    trace_scope,
+)
 from app.observability.recording import (
     record_consensus,
+    record_evaluation_context,
     record_final_context,
-    record_retrieval_stages,
 )
 from app.observability.repository import (
     InMemoryTraceRepository,
     TraceRepository,
-    write_trace_safely,
+    dispatch_trace_write,
 )
 from app.orchestration.common import (
     VET_REFERRAL_LINE,
@@ -26,6 +31,7 @@ from app.orchestration.common import (
     record_health_safely,
 )
 from app.prompts.v1 import (
+    FAST_PROMPT_VERSION,
     HEALTH_PROMPT_VERSION,
     HEALTH_SYSTEM_PROMPT_V1,
     SYMPTOM_INTAKE_SYSTEM_PROMPT_V1,
@@ -40,7 +46,7 @@ from app.schemas.api import HealthChatRequest, HealthChatResponse
 from app.schemas.corpora import HealthEntry
 from app.schemas.enums import CatSex, Corner, TriageResponseKind, UrgencyTier
 from app.schemas.llm import Claim, SymptomIntake, TriageResult
-from app.schemas.trace import GroundednessOutcome
+from app.schemas.trace import GroundednessOutcome, ModelOperation
 from app.url_safety import safe_source_url
 from app.tools.contracts import (
     GroundingEvidence,
@@ -69,6 +75,7 @@ class HealthOrchestrator:
         red_flags: DeterministicRedFlagChecker,
         groundedness: CompositeGroundednessValidator,
         traces: TraceRepository | None = None,
+        deployment_version: str | None = None,
     ) -> None:
         self._llm = llm
         self._traces = traces or InMemoryTraceRepository()
@@ -79,6 +86,7 @@ class HealthOrchestrator:
         self._memory_writer = memory_writer
         self._red_flags = red_flags
         self._groundedness = groundedness
+        self._deployment_version = deployment_version
 
     async def handle(
         self, request: HealthChatRequest, cat_sex: CatSex = CatSex.UNKNOWN
@@ -89,12 +97,14 @@ class HealthOrchestrator:
             session_id=request.session_id,
             corner=Corner.HEALTH,
             query=request.message or "",
+            deployment_version=self._deployment_version,
         )
         with trace_scope(collector):
             try:
                 response = await self._handle(request, cat_sex)
             except Exception:
                 logger.exception("health orchestration failed closed")
+                _set_outcome_reason("orchestration_failed")
                 fallback = no_reliable_information()
                 session_id = await record_health_safely(
                     self._memory_writer, request, fallback.message
@@ -107,12 +117,12 @@ class HealthOrchestrator:
             collector.set_outcome(
                 response_kind=response.result.response_kind.value,
                 response_text=response.result.message,
+                response_payload=response.result.model_dump(mode="json"),
                 prompt_version=HEALTH_PROMPT_VERSION,
             )
-            # Observational, and after the answer exists. `write_trace_safely`
-            # cannot raise, whatever repository is installed, so no trace fault
-            # can fail a user request.
-            await write_trace_safely(self._traces, collector.build())
+            # Durable persistence is supervised in the background: trace I/O
+            # cannot add latency to, or fail, the user response.
+            dispatch_trace_write(self._traces, collector.build())
             return response
 
     async def _handle(
@@ -124,6 +134,7 @@ class HealthOrchestrator:
         raw_result = self._red_flags.check_raw(raw_text)
         if raw_result.matched_rules:
             _record_red_flag(raw_result)
+            _set_outcome_reason("deterministic_red_flag")
             return await self._canned(request, raw_result.canned_response_id, cat_sex)
 
         # A caller-supplied structured intake is also checked before any LLM call.
@@ -132,20 +143,27 @@ class HealthOrchestrator:
             structured_result = self._red_flags.check_intake(intake)
             if structured_result.matched_rules:
                 _record_red_flag(structured_result)
+                _set_outcome_reason("deterministic_red_flag")
                 return await self._canned(
                     request, structured_result.canned_response_id, cat_sex
                 )
         else:
-            extracted = await self._llm.generate(
-                SymptomIntake,
-                model=self._fast_model,
-                purpose=ModelPurpose.FAST,
-                system_prompt=SYMPTOM_INTAKE_SYSTEM_PROMPT_V1,
-                cache_context="",
-                user_prompt=raw_text,
-                max_tokens=700,
+            extracted = await timed_awaitable(
+                "intake_extraction_ms",
+                self._llm.generate(
+                    SymptomIntake,
+                    model=self._fast_model,
+                    purpose=ModelPurpose.FAST,
+                    operation=ModelOperation.HEALTH_INTAKE_EXTRACTION,
+                    prompt_version=FAST_PROMPT_VERSION,
+                    system_prompt=SYMPTOM_INTAKE_SYSTEM_PROMPT_V1,
+                    cache_context="",
+                    user_prompt=raw_text,
+                    max_tokens=700,
+                ),
             )
             if extracted.value is None:
+                _set_outcome_reason("intake_extraction_failed")
                 fallback = no_reliable_information()
                 session_id = await record_health_safely(
                     self._memory_writer, request, fallback.message
@@ -159,6 +177,7 @@ class HealthOrchestrator:
             combined = self._red_flags.check_both(raw_text, intake)
             if combined.matched_rules:
                 _record_red_flag(combined)
+                _set_outcome_reason("deterministic_red_flag")
                 return await self._canned(request, combined.canned_response_id, cat_sex)
 
         query = raw_text or intake.model_dump_json()
@@ -167,24 +186,34 @@ class HealthOrchestrator:
             collector.stage_timer("retrieval") if collector else nullcontext()
         )
         with retrieval_timer:
-            vet_output, memory_output, session_context = await asyncio.gather(
-            self._vet.retrieve(
-                VetKnowledgeRetrieverInput(
-                    query=query,
-                    cat_id=request.cat_id,
-                )
-            ),
-            self._memory.retrieve(
-                MemoryRetrieverInput(cat_id=request.cat_id, query=query, limit=5)
-            ),
-                self._memory_writer.working_context(
-                    request.cat_id, request.session_id, Corner.HEALTH
+            vet_output, memory_bundle = await asyncio.gather(
+                self._vet.retrieve(
+                    VetKnowledgeRetrieverInput(
+                        query=query,
+                        cat_id=request.cat_id,
+                    )
+                ),
+                timed_awaitable(
+                    "memory_ms",
+                    asyncio.gather(
+                        self._memory.retrieve(
+                            MemoryRetrieverInput(
+                                cat_id=request.cat_id, query=query, limit=5
+                            )
+                        ),
+                        self._memory_writer.working_context(
+                            request.cat_id, request.session_id, Corner.HEALTH
+                        ),
+                    ),
                 ),
             )
-        record_retrieval_stages(vet_output.entries)
+        memory_output, session_context = memory_bundle
         record_final_context(vet_output.entries)
         record_consensus(vet_output.entries)
         if not vet_output.entries:
+            _set_outcome_reason(
+                "retrieval_failed" if vet_output.error is not None else "no_retrieval_results"
+            )
             fallback = no_reliable_information()
             session_id = await record_health_safely(
                 self._memory_writer, request, fallback.message
@@ -198,8 +227,14 @@ class HealthOrchestrator:
         context = _health_context(
             vet_output.entries, memory_output, session_context
         )
-        draft = await self._generate(request, intake, context)
+        _record_health_evaluation_context(
+            vet_output.entries, memory_output, session_context
+        )
+        draft = await timed_awaitable(
+            "primary_generation_ms", self._generate(request, intake, context)
+        )
         if draft is None:
+            _set_outcome_reason("generation_failed")
             fallback = no_reliable_information()
             session_id = await record_health_safely(
                 self._memory_writer, request, fallback.message
@@ -219,20 +254,27 @@ class HealthOrchestrator:
             collector.stage_timer("validation") if collector else nullcontext()
         )
         with validation_timer:
-            verdict = await self._groundedness.validate_health(draft, ids, evidence)
+            verdict = await timed_awaitable(
+                "groundedness_ms",
+                self._groundedness.validate_health(draft, ids, evidence),
+            )
         grounded = verdict.passed
         if verdict.passed:
             _set_groundedness(GroundednessOutcome.PASSED)
         if not verdict.passed:
-            regenerated = await self._generate(
-                request,
-                intake,
-                context,
-                unsupported=verdict.unsupported_claims,
+            regenerated = await timed_awaitable(
+                "regeneration_ms",
+                self._generate(
+                    request,
+                    intake,
+                    context,
+                    unsupported=verdict.unsupported_claims,
+                ),
             )
             if regenerated is not None:
-                second = await self._groundedness.validate_health(
-                    regenerated, ids, evidence
+                second = await timed_awaitable(
+                    "groundedness_ms",
+                    self._groundedness.validate_health(regenerated, ids, evidence),
                 )
                 if second.passed:
                     draft = regenerated
@@ -259,6 +301,7 @@ class HealthOrchestrator:
                 draft = None
 
         if not grounded or draft is None or not draft.claims:
+            _set_outcome_reason("groundedness_failed")
             fallback = no_reliable_information()
             session_id = await record_health_safely(
                 self._memory_writer, request, fallback.message
@@ -270,6 +313,7 @@ class HealthOrchestrator:
             )
 
         final = _dispose_health_draft(draft, vet_output.entries)
+        _set_outcome_reason("triage_completed")
         session_id = await record_health_safely(
             self._memory_writer, request, final.message
         )
@@ -296,6 +340,8 @@ class HealthOrchestrator:
             TriageResult,
             model=self._health_model,
             purpose=ModelPurpose.HEALTH,
+            operation=ModelOperation.HEALTH_GENERATION,
+            prompt_version=HEALTH_PROMPT_VERSION,
             system_prompt=HEALTH_SYSTEM_PROMPT_V1,
             cache_context=context,
             user_prompt=(
@@ -355,16 +401,7 @@ def _health_context(
 ) -> str:
     blocks: list[str] = []
     for ranked in entries:
-        entry = ranked.entry
-        blocks.append(
-            f"ENTRY_ID: {entry.id}\n"
-            f"TOPIC: {entry.topic}\n"
-            f"SUMMARY: {entry.summary}\n"
-            f"URGENCY: {entry.urgency_tier.value}\n"
-            f"WHEN_TO_SEE_VET: {entry.when_to_see_vet}\n"
-            f"RELATED_CONDITIONS: {' | '.join(entry.related_conditions)}\n"
-            f"SOURCES: {' | '.join(_health_source_context(source.title, source.organization, source.url) for source in entry.sources)}"
-        )
+        blocks.append(_health_entry_prompt_block(ranked))
     result = getattr(memory_output, "result", None)
     if result is not None:
         blocks.append("ACTIVE CAT PROFILE:\n" + "\n".join(result.profile_facts))
@@ -377,6 +414,47 @@ def _health_context(
     return "\n\n".join(blocks)
 
 
+def _health_entry_prompt_block(ranked: RankedHealthEntry) -> str:
+    """Exact veterinary-corpus block supplied to health generation."""
+
+    entry = ranked.entry
+    return (
+        f"ENTRY_ID: {entry.id}\n"
+        f"TOPIC: {entry.topic}\n"
+        f"SUMMARY: {entry.summary}\n"
+        f"URGENCY: {entry.urgency_tier.value}\n"
+        f"WHEN_TO_SEE_VET: {entry.when_to_see_vet}\n"
+        f"RELATED_CONDITIONS: {' | '.join(entry.related_conditions)}\n"
+        f"SOURCES: "
+        + " | ".join(
+            _health_source_context(source.title, source.organization, source.url)
+            for source in entry.sources
+        )
+    )
+
+
+def _record_health_evaluation_context(
+    entries: Sequence[RankedHealthEntry],
+    memory_output: MemoryRetrieverOutput,
+    session_context: list[str],
+) -> None:
+    memory = getattr(memory_output, "result", None)
+    record_evaluation_context(
+        prompt_visible_context_version="health-context-v1",
+        evidence=[
+            (ranked.entry_id, _health_entry_prompt_block(ranked))
+            for ranked in entries
+        ],
+        profile_facts=[] if memory is None else memory.profile_facts,
+        long_term_memory_context=(
+            []
+            if memory is None
+            else [item.summary for item in memory.relevant_summaries]
+        ),
+        session_context=session_context,
+    )
+
+
 def _health_evidence(entry: HealthEntry) -> str:
     return "\n".join(
         [
@@ -386,6 +464,12 @@ def _health_evidence(entry: HealthEntry) -> str:
             *entry.related_conditions,
         ]
     )
+
+
+def _set_outcome_reason(reason: str) -> None:
+    collector = current_trace()
+    if collector is not None:
+        collector.set_outcome(outcome_reason=reason)
 
 
 def _strip_unsupported(

@@ -1,20 +1,24 @@
 """FastAPI application with explicit lifespan and typed error containment."""
 
 import logging
+import time
 from contextlib import asynccontextmanager
 from typing import AsyncIterator
+from uuid import UUID
 
 from fastapi import FastAPI, Request, status
 from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import JSONResponse
+from fastapi.responses import JSONResponse, Response
+from starlette.middleware.base import RequestResponseEndpoint
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from app.api.rate_limit import reset_rate_limiter
 from app.api.routes import router
-from app.container import build_services, close_services, set_services
+from app.container import build_services, close_services, get_services, set_services
 from app.errors import APIErrorCode, APIErrorResponse, ApplicationError
 from app.logging_config import configure_logging
+from app.observability.repository import dispatch_request_timing
 from app.runtime_config import load_runtime_settings
 
 
@@ -52,6 +56,34 @@ app.add_middleware(
     allow_methods=["*"],
     allow_headers=["*"],
 )
+
+
+@app.middleware("http")
+async def capture_chat_request_total(
+    request: Request, call_next: RequestResponseEndpoint
+) -> Response:
+    """Measure HTTP-layer server processing without delaying trace persistence."""
+
+    started = time.perf_counter()
+    response = await call_next(request)
+    generation = response.headers.get("X-Generation-ID")
+    if generation is not None:
+        try:
+            services = get_services()
+            if services.traces is not None:
+                dispatch_request_timing(
+                    services.traces,
+                    UUID(generation),
+                    (time.perf_counter() - started) * 1000,
+                )
+        except Exception:
+            # Timing is diagnostic only; it may never alter a completed answer.
+            logging.getLogger(__name__).debug(
+                "request timing unavailable", exc_info=True
+            )
+    return response
+
+
 app.include_router(router)
 
 

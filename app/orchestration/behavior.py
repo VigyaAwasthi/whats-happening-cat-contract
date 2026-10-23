@@ -9,23 +9,29 @@ from uuid import UUID
 
 from app.llm.client import ModelPurpose, StructuredLLMClient
 from app.memory.service import CatMemoryService
-from app.observability.collector import TraceCollector, current_trace, trace_scope
+from app.observability.collector import (
+    TraceCollector,
+    current_trace,
+    timed_awaitable,
+    trace_scope,
+)
 from app.observability.recording import (
     record_consensus,
+    record_evaluation_context,
     record_final_context,
-    record_retrieval_stages,
 )
 from app.observability.repository import (
     InMemoryTraceRepository,
     TraceRepository,
-    write_trace_safely,
+    dispatch_trace_write,
 )
 from app.prompts.v1 import (
     BEHAVIOR_PROMPT_VERSION,
     BEHAVIOR_SYSTEM_PROMPT_V1,
+    FAST_PROMPT_VERSION,
     HEALTH_SIGNAL_SYSTEM_PROMPT_V1,
 )
-from app.schemas.trace import GroundednessOutcome, RetrievalConsensus
+from app.schemas.trace import GroundednessOutcome, ModelOperation
 from app.safety.groundedness import CompositeGroundednessValidator
 from app.safety.red_flags import DeterministicRedFlagChecker, canned_response
 from app.schemas.api import BehaviorChatRequest, BehaviorChatResponse
@@ -70,6 +76,7 @@ class BehaviorOrchestrator:
         red_flags: DeterministicRedFlagChecker,
         groundedness: CompositeGroundednessValidator,
         traces: TraceRepository | None = None,
+        deployment_version: str | None = None,
     ) -> None:
         self._llm = llm
         self._traces = traces or InMemoryTraceRepository()
@@ -84,6 +91,7 @@ class BehaviorOrchestrator:
         self._memory_writer = memory_writer
         self._red_flags = red_flags
         self._groundedness = groundedness
+        self._deployment_version = deployment_version
 
     async def handle(self, request: BehaviorChatRequest) -> BehaviorChatResponse:
         collector = TraceCollector(
@@ -91,12 +99,14 @@ class BehaviorOrchestrator:
             session_id=request.session_id,
             corner=Corner.BEHAVIOR,
             query=request.message,
+            deployment_version=self._deployment_version,
         )
         with trace_scope(collector):
             try:
                 response = await self._handle(request)
             except Exception:
                 logger.exception("behavior orchestration failed closed")
+                _set_outcome_reason("orchestration_failed")
                 response = BehaviorChatResponse(
                     session_id=request.session_id,
                     result=_behavior_fallback(),
@@ -105,18 +115,19 @@ class BehaviorOrchestrator:
             collector.set_outcome(
                 answer_mode=response.result.answer_mode.value,
                 response_text=response.result.interpretation,
+                response_payload=response.result.model_dump(mode="json"),
                 prompt_version=BEHAVIOR_PROMPT_VERSION,
             )
-            # Persisting the trace is observational and comes after the answer
-            # is fully formed. `write_trace_safely` cannot raise, whatever
-            # repository is installed, so no trace fault can fail a request.
-            await write_trace_safely(self._traces, collector.build())
+            # Durable persistence is supervised in the background: trace I/O
+            # cannot add latency to, or fail, the user response.
+            dispatch_trace_write(self._traces, collector.build())
             return response
 
     async def _handle(self, request: BehaviorChatRequest) -> BehaviorChatResponse:
         red_flag = self._red_flags.check_raw(request.message)
         if red_flag.matched_rules:
             _record_red_flag(red_flag)
+            _set_outcome_reason("deterministic_red_flag")
             return await self._nudge(request, red_flag.canned_response_id)
 
         collector = current_trace()
@@ -124,36 +135,43 @@ class BehaviorOrchestrator:
             collector.stage_timer("retrieval") if collector else nullcontext()
         )
         with retrieval_timer:
-            (
-                signal,
-                behavior_output,
-                memory_output,
-                session_context,
-            ) = await asyncio.gather(
-                self._llm.generate(
+            signal, behavior_output, memory_bundle = await asyncio.gather(
+                timed_awaitable(
+                    "health_signal_ms",
+                    self._llm.generate(
                     HealthSignalCheck,
                     model=self._fast_model,
                     purpose=ModelPurpose.FAST,
+                    operation=ModelOperation.BEHAVIOR_HEALTH_SIGNAL,
+                    prompt_version=FAST_PROMPT_VERSION,
                     system_prompt=HEALTH_SIGNAL_SYSTEM_PROMPT_V1,
                     cache_context="",
                     user_prompt=request.message,
                     max_tokens=300,
+                    ),
                 ),
                 self._behavior.retrieve(
                     BehaviorKnowledgeRetrieverInput(
                         query=request.message, cat_id=request.cat_id
                     )
                 ),
-                self._memory.retrieve(
-                    MemoryRetrieverInput(
-                        query=request.message, cat_id=request.cat_id, limit=5
-                    )
-                ),
-                self._memory_writer.working_context(
-                    request.cat_id, request.session_id, Corner.BEHAVIOR
+                timed_awaitable(
+                    "memory_ms",
+                    asyncio.gather(
+                        self._memory.retrieve(
+                            MemoryRetrieverInput(
+                                query=request.message,
+                                cat_id=request.cat_id,
+                                limit=5,
+                            )
+                        ),
+                        self._memory_writer.working_context(
+                            request.cat_id, request.session_id, Corner.BEHAVIOR
+                        ),
+                    ),
                 ),
             )
-        record_retrieval_stages(behavior_output.entries)
+        memory_output, session_context = memory_bundle
         grounded_entries = _entries_with_grounding_evidence(
             request.message,
             behavior_output.entries,
@@ -183,6 +201,9 @@ class BehaviorOrchestrator:
             session_context,
             answer_mode=answer_mode,
         )
+        _record_behavior_evaluation_context(
+            grounded_entries, memory_output, session_context
+        )
         generation_timer = (
             collector.stage_timer("generation") if collector else nullcontext()
         )
@@ -191,6 +212,8 @@ class BehaviorOrchestrator:
                 BehaviorInterpretation,
                 model=self._behavior_model,
                 purpose=ModelPurpose.BEHAVIOR,
+                operation=ModelOperation.BEHAVIOR_GENERATION,
+                prompt_version=BEHAVIOR_PROMPT_VERSION,
                 system_prompt=BEHAVIOR_SYSTEM_PROMPT_V1,
                 cache_context=context,
                 user_prompt=request.message,
@@ -297,6 +320,7 @@ class BehaviorOrchestrator:
             result = _with_medical_advisory(result, advisory_flag)
 
         session_id = await self._record(request, result)
+        _set_outcome_reason("behavior_completed")
         return BehaviorChatResponse(
             session_id=session_id,
             result=result,
@@ -378,6 +402,12 @@ def _set_groundedness(outcome: GroundednessOutcome) -> None:
         collector.set_groundedness(outcome)
 
 
+def _set_outcome_reason(reason: str) -> None:
+    collector = current_trace()
+    if collector is not None:
+        collector.set_outcome(outcome_reason=reason)
+
+
 def _coverage_ratio(
     query: str, entries: Sequence[RankedBehaviorEntry]
 ) -> float | None:
@@ -396,22 +426,7 @@ def _behavior_context(
     answer_mode: BehaviorAnswerMode,
 ) -> str:
     blocks = [f"ANSWER_MODE: {answer_mode.value}"]
-    blocks.extend(
-        (
-            f"ENTRY_ID: {ranked.entry_id}\n"
-            f"SUMMARY: {ranked.entry.summary}\n"
-            f"CONFIDENCE: {ranked.entry.confidence.value}\n"
-            f"CLARIFYING_QUESTIONS: {' | '.join(ranked.entry.clarifying_questions)}\n"
-            f"SOURCES: "
-            + " | ".join(
-                _behavior_source_context(
-                    source.title, source.organization, source.url
-                )
-                for source in ranked.entry.sources
-            )
-        )
-        for ranked in entries
-    )
+    blocks.extend(_behavior_entry_prompt_block(ranked) for ranked in entries)
     memory = getattr(memory_output, "result", None)
     if memory is not None:
         blocks.append("ACTIVE CAT PROFILE:\n" + "\n".join(memory.profile_facts))
@@ -422,6 +437,44 @@ def _behavior_context(
     if session_context:
         blocks.append("CURRENT CAT/CORNER SESSION:\n" + "\n".join(session_context))
     return "\n\n".join(blocks)
+
+
+def _behavior_entry_prompt_block(ranked: RankedBehaviorEntry) -> str:
+    """Exact behavior-corpus block supplied to the model."""
+
+    return (
+        f"ENTRY_ID: {ranked.entry_id}\n"
+        f"SUMMARY: {ranked.entry.summary}\n"
+        f"CONFIDENCE: {ranked.entry.confidence.value}\n"
+        f"CLARIFYING_QUESTIONS: {' | '.join(ranked.entry.clarifying_questions)}\n"
+        f"SOURCES: "
+        + " | ".join(
+            _behavior_source_context(source.title, source.organization, source.url)
+            for source in ranked.entry.sources
+        )
+    )
+
+
+def _record_behavior_evaluation_context(
+    entries: Sequence[RankedBehaviorEntry],
+    memory_output: MemoryRetrieverOutput,
+    session_context: list[str],
+) -> None:
+    memory = getattr(memory_output, "result", None)
+    record_evaluation_context(
+        prompt_visible_context_version="behavior-context-v1",
+        evidence=[
+            (ranked.entry_id, _behavior_entry_prompt_block(ranked))
+            for ranked in entries
+        ],
+        profile_facts=[] if memory is None else memory.profile_facts,
+        long_term_memory_context=(
+            []
+            if memory is None
+            else [item.summary for item in memory.relevant_summaries]
+        ),
+        session_context=session_context,
+    )
 
 
 def _source_fallback(entry: BehaviorEntry) -> BehaviorInterpretation:

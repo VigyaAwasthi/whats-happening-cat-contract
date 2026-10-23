@@ -39,6 +39,8 @@ async def _show(settings: RuntimeSettings, args: argparse.Namespace) -> int:
     print(f"generation  : {trace.generation_id}")
     print(f"created     : {trace.created_at:%Y-%m-%d %H:%M:%S %Z}")
     print(f"corner      : {trace.corner.value}")
+    print(f"trace schema: {trace.trace_schema_version.value}")
+    print(f"deployment  : {trace.deployment_version or '-'}")
     print(f"cat/session : {trace.cat_id} / {trace.session_id}")
     print(f"mode        : {trace.answer_mode or trace.response_kind}")
     print(f"prompt      : {trace.prompt_version}")
@@ -86,18 +88,32 @@ async def _show(settings: RuntimeSettings, args: argparse.Namespace) -> int:
         print("  (none — the deterministic gate answered without a model)")
     for call in trace.model_calls:
         print(
-            f"  {call.purpose:<9} {call.model:<28} in={call.input_tokens:<6} "
+            f"  {(call.operation.value if call.operation else call.purpose):<27} "
+            f"{call.model:<28} in={call.input_tokens:<6} "
             f"out={call.output_tokens:<6} cache_r={call.cache_read_tokens:<6} "
             f"cache_w={call.cache_write_tokens:<6} {call.latency_ms:>7.1f}ms "
-            f"{call.validation} x{call.attempts} ${call.cost_usd:.6f}"
+            f"{call.validation} attempt={call.attempt_no or '-'} "
+            f"logical={str(call.logical_call_id)[:8] if call.logical_call_id else '-'} "
+            f"${call.cost_usd:.6f}"
         )
     print("")
-    print(
-        f"latency     : retrieval={trace.latency.retrieval_ms:.1f}ms "
-        f"generation={trace.latency.generation_ms:.1f}ms "
-        f"validation={trace.latency.validation_ms:.1f}ms "
-        f"total={trace.latency.total_ms:.1f}ms"
-    )
+    if trace.trace_schema_version.value == "v2":
+        print(
+            "latency     : "
+            f"orchestration={trace.latency.orchestration_ms or 0:.1f}ms "
+            f"retrieval-semantic={trace.latency.semantic_search_ms or 0:.1f}ms "
+            f"retrieval-lexical={trace.latency.lexical_search_ms or 0:.1f}ms "
+            f"reranking={trace.latency.reranking_ms or 0:.1f}ms "
+            f"primary-generation={trace.latency.primary_generation_ms or 0:.1f}ms "
+            f"regeneration={trace.latency.regeneration_ms or 0:.1f}ms"
+        )
+    else:
+        print(
+            f"latency(v1) : retrieval={trace.latency.retrieval_ms:.1f}ms "
+            f"generation={trace.latency.generation_ms:.1f}ms "
+            f"validation={trace.latency.validation_ms:.1f}ms "
+            f"total={trace.latency.total_ms:.1f}ms"
+        )
     print(f"tokens      : in={trace.total_input_tokens} out={trace.total_output_tokens}")
     print(f"cost        : ${trace.cost_usd:.6f}")
     print(f"groundedness: {trace.groundedness.value}")

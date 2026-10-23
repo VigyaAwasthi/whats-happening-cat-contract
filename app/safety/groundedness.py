@@ -3,9 +3,10 @@
 from collections.abc import Sequence
 
 from app.llm.client import ModelPurpose, StructuredLLMClient
-from app.prompts.v1 import GROUNDEDNESS_SYSTEM_PROMPT_V1
+from app.prompts.v1 import FAST_PROMPT_VERSION, GROUNDEDNESS_SYSTEM_PROMPT_V1
 from app.schemas.enums import ToolErrorCode
 from app.schemas.llm import GroundednessVerdict, TriageResult
+from app.schemas.trace import ModelOperation
 from app.tools.contracts import (
     GroundingEvidence,
     GroundednessValidator,
@@ -44,6 +45,16 @@ class CompositeGroundednessValidator(GroundednessValidator):
     async def validate(
         self, request: GroundednessValidatorInput
     ) -> GroundednessValidatorOutput:
+        return await self._validate(
+            request, operation=ModelOperation.BEHAVIOR_GROUNDEDNESS
+        )
+
+    async def _validate(
+        self,
+        request: GroundednessValidatorInput,
+        *,
+        operation: ModelOperation,
+    ) -> GroundednessValidatorOutput:
         if not request.retrieved_entries:
             return GroundednessValidatorOutput(
                 verdict=GroundednessVerdict(
@@ -60,6 +71,8 @@ class CompositeGroundednessValidator(GroundednessValidator):
             GroundednessVerdict,
             model=self._fast_model,
             purpose=ModelPurpose.FAST,
+            operation=operation,
+            prompt_version=FAST_PROMPT_VERSION,
             system_prompt=GROUNDEDNESS_SYSTEM_PROMPT_V1,
             cache_context=context,
             user_prompt=request.draft_answer,
@@ -86,7 +99,7 @@ class CompositeGroundednessValidator(GroundednessValidator):
         deterministic = self.validate_citations(draft, retrieved_entry_ids)
         if not deterministic.passed:
             return deterministic
-        output = await self.validate(
+        output = await self._validate(
             GroundednessValidatorInput(
                 draft_answer=(
                     draft.message
@@ -97,7 +110,8 @@ class CompositeGroundednessValidator(GroundednessValidator):
                     GroundingEvidence(entry_id=entry_id, text=text)
                     for entry_id, text in evidence
                 ],
-            )
+            ),
+            operation=ModelOperation.HEALTH_GROUNDEDNESS,
         )
         if output.verdict is not None:
             return output.verdict

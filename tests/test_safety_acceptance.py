@@ -46,6 +46,7 @@ from app.schemas.llm import (
     SymptomIntake,
     TriageResult,
 )
+from app.schemas.trace import ModelOperation
 from app.schemas.memory import MemoryResult
 from app.tools.contracts import (
     BehaviorKnowledgeRetrieverOutput,
@@ -76,6 +77,8 @@ class FakeLLM:
         *,
         model: str,
         purpose: ModelPurpose,
+        operation: ModelOperation,
+        prompt_version: str,
         system_prompt: str,
         cache_context: str,
         user_prompt: str,
@@ -436,6 +439,8 @@ async def test_malformed_model_json_fails_closed_without_partial_answer() -> Non
         SymptomIntake,
         model="fast",
         purpose=ModelPurpose.FAST,
+        operation=ModelOperation.HEALTH_INTAKE_EXTRACTION,
+        prompt_version="fast-v1",
         system_prompt="structured",
         cache_context="",
         user_prompt="ambiguous symptom",

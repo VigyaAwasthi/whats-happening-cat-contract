@@ -6,8 +6,10 @@ own failures after logging. Callers do not need a try/except, and must not gate
 the response on the result.
 """
 
+import asyncio
 import json
 import logging
+import time
 from datetime import datetime, timedelta, timezone
 from typing import Any, Protocol
 from uuid import UUID
@@ -16,6 +18,7 @@ from app.db import Database
 from app.schemas.trace import GenerationTrace
 
 logger = logging.getLogger(__name__)
+_pending_trace_writes: dict[UUID, asyncio.Task[bool]] = {}
 
 
 async def write_trace_safely(
@@ -39,6 +42,67 @@ async def write_trace_safely(
         return False
 
 
+def dispatch_trace_write(repository: "TraceRepository", trace: GenerationTrace) -> None:
+    """Start best-effort persistence without holding the user response open.
+
+    The exact in-memory development repository is synchronous-in-effect and is
+    populated immediately so local exports/tests remain deterministic. Durable
+    and custom repositories run in a supervised background task whose failure
+    is contained by ``write_trace_safely``.
+    """
+
+    if type(repository) is InMemoryTraceRepository:
+        repository.traces[trace.generation_id] = trace
+        return
+    try:
+        task = asyncio.create_task(write_trace_safely(repository, trace))
+        _pending_trace_writes[trace.generation_id] = task
+        task.add_done_callback(
+            lambda completed: _pending_trace_writes.pop(trace.generation_id, None)
+        )
+    except Exception:
+        logger.exception(
+            "generation trace dispatch failed; answer unaffected generation_id=%s",
+            trace.generation_id,
+        )
+
+
+def dispatch_request_timing(
+    repository: "TraceRepository", generation_id: UUID, milliseconds: float
+) -> None:
+    """Persist HTTP-layer server time after response construction, never inline."""
+
+    if type(repository) is InMemoryTraceRepository:
+        trace = repository.traces.get(generation_id)
+        if trace is not None:
+            repository.traces[generation_id] = trace.model_copy(
+                update={
+                    "latency": trace.latency.model_copy(
+                        update={"request_total_ms": max(0.0, milliseconds)}
+                    )
+                }
+            )
+        return
+
+    async def persist_after_trace() -> None:
+        pending = _pending_trace_writes.get(generation_id)
+        if pending is not None:
+            await pending
+        try:
+            await repository.record_request_total(generation_id, milliseconds)
+        except Exception:
+            logger.debug(
+                "request timing persistence unavailable generation_id=%s",
+                generation_id,
+                exc_info=True,
+            )
+
+    try:
+        asyncio.create_task(persist_after_trace())
+    except Exception:
+        logger.debug("request timing dispatch unavailable", exc_info=True)
+
+
 class TraceRepository(Protocol):
     """Stores generation traces without ever propagating a failure."""
 
@@ -56,6 +120,12 @@ class TraceRepository(Protocol):
 
     async def prune(self, older_than_days: int) -> int:
         """Delete traces past the retention window; returns rows removed."""
+        ...
+
+    async def record_request_total(
+        self, generation_id: UUID, milliseconds: float
+    ) -> None:
+        """Best-effort HTTP-layer timing update after response construction."""
         ...
 
 
@@ -90,6 +160,19 @@ class InMemoryTraceRepository:
             del self.traces[generation_id]
         return len(stale)
 
+    async def record_request_total(
+        self, generation_id: UUID, milliseconds: float
+    ) -> None:
+        trace = self.traces.get(generation_id)
+        if trace is not None:
+            self.traces[generation_id] = trace.model_copy(
+                update={
+                    "latency": trace.latency.model_copy(
+                        update={"request_total_ms": max(0.0, milliseconds)}
+                    )
+                }
+            )
+
 
 class PostgresTraceRepository:
     """Durable trace storage. Failures are logged and swallowed, by contract."""
@@ -98,20 +181,27 @@ class PostgresTraceRepository:
         self._database = database
 
     async def write(self, trace: GenerationTrace) -> bool:
+        started = time.perf_counter()
         try:
             await self._database.execute(
                 """
                 INSERT INTO generation_traces (
                     generation_id, cat_id, session_id, corner, created_at,
+                    trace_schema_version, deployment_version,
                     query, response_text, retrieval, consensus,
+                    response_payload, evaluation_context, retrieval_configuration,
                     answer_mode, response_kind, model_calls, prompt_version,
+                    outcome_reason,
                     model_call_count, total_input_tokens, total_output_tokens,
                     cache_read_tokens, cache_write_tokens, cost_usd, latency,
                     groundedness, red_flag_fired, red_flag_rules, canned_response_id
                 ) VALUES (
                     %s, %s, %s, %s, %s,
+                    %s, %s,
                     %s, %s, %s::jsonb, %s::jsonb,
+                    %s::jsonb, %s::jsonb, %s::jsonb,
                     %s, %s, %s::jsonb, %s,
+                    %s,
                     %s, %s, %s,
                     %s, %s, %s, %s::jsonb,
                     %s, %s, %s::jsonb, %s
@@ -124,14 +214,32 @@ class PostgresTraceRepository:
                     trace.session_id,
                     trace.corner.value,
                     trace.created_at,
+                    trace.trace_schema_version.value,
+                    trace.deployment_version,
                     trace.query,
                     trace.response_text,
                     json.dumps([row.model_dump(mode="json") for row in trace.retrieval]),
                     json.dumps(trace.consensus.model_dump(mode="json")),
+                    (
+                        None
+                        if trace.response_payload is None
+                        else json.dumps(trace.response_payload)
+                    ),
+                    (
+                        None
+                        if trace.evaluation_context is None
+                        else trace.evaluation_context.model_dump_json()
+                    ),
+                    (
+                        None
+                        if trace.retrieval_configuration is None
+                        else trace.retrieval_configuration.model_dump_json()
+                    ),
                     trace.answer_mode,
                     trace.response_kind,
                     json.dumps([call.model_dump(mode="json") for call in trace.model_calls]),
                     trace.prompt_version,
+                    trace.outcome_reason,
                     trace.model_call_count,
                     trace.total_input_tokens,
                     trace.total_output_tokens,
@@ -144,6 +252,29 @@ class PostgresTraceRepository:
                     json.dumps(trace.red_flag_rules),
                     trace.canned_response_id,
                 ),
+            )
+            persistence_ms = (time.perf_counter() - started) * 1000
+            try:
+                await self._database.execute(
+                    """
+                    UPDATE generation_traces
+                    SET latency = jsonb_set(
+                        latency, '{trace_persistence_ms}', to_jsonb(%s::numeric), true
+                    )
+                    WHERE generation_id = %s
+                    """,
+                    (persistence_ms, trace.generation_id),
+                )
+            except Exception:
+                logger.debug(
+                    "trace persistence timing update unavailable generation_id=%s",
+                    trace.generation_id,
+                    exc_info=True,
+                )
+            logger.info(
+                "generation_trace_persisted generation_id=%s latency_ms=%.1f",
+                trace.generation_id,
+                persistence_ms,
             )
             return True
         except Exception:
@@ -186,6 +317,27 @@ class PostgresTraceRepository:
             "DELETE FROM generation_traces WHERE created_at < %s", (cutoff,)
         )
 
+    async def record_request_total(
+        self, generation_id: UUID, milliseconds: float
+    ) -> None:
+        try:
+            await self._database.execute(
+                """
+                UPDATE generation_traces
+                SET latency = jsonb_set(
+                    latency, '{request_total_ms}', to_jsonb(%s::numeric), true
+                )
+                WHERE generation_id = %s AND trace_schema_version = 'v2'
+                """,
+                (max(0.0, milliseconds), generation_id),
+            )
+        except Exception:
+            logger.debug(
+                "request timing write failed generation_id=%s",
+                generation_id,
+                exc_info=True,
+            )
+
 
 def _to_trace(row: dict[str, Any]) -> GenerationTrace:
     """Rebuild the typed record from a row, tolerating text-or-jsonb columns."""
@@ -202,12 +354,20 @@ def _to_trace(row: dict[str, Any]) -> GenerationTrace:
             "session_id": row["session_id"],
             "corner": row["corner"],
             "created_at": row["created_at"],
+            "trace_schema_version": row.get("trace_schema_version") or "v1",
+            "deployment_version": row.get("deployment_version"),
             "query": row.get("query") or "",
             "response_text": row.get("response_text") or "",
+            "response_payload": decode(row.get("response_payload"), None),
+            "evaluation_context": decode(row.get("evaluation_context"), None),
             "retrieval": decode(row.get("retrieval"), []),
             "consensus": decode(row.get("consensus"), {}),
+            "retrieval_configuration": decode(
+                row.get("retrieval_configuration"), None
+            ),
             "answer_mode": row.get("answer_mode"),
             "response_kind": row.get("response_kind"),
+            "outcome_reason": row.get("outcome_reason"),
             "model_calls": decode(row.get("model_calls"), []),
             "prompt_version": row.get("prompt_version") or "v1",
             "model_call_count": row.get("model_call_count") or 0,

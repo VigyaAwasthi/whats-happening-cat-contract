@@ -20,7 +20,7 @@ from app.observability.collector import TraceCollector, trace_scope
 from app.observability.repository import InMemoryTraceRepository
 from app.schemas.api import FeedbackRequest
 from app.schemas.enums import Corner, FeedbackReason, FeedbackThumb
-from app.schemas.trace import GroundednessOutcome, RetrievalStage
+from app.schemas.trace import GroundednessOutcome, RetrievalStage, TraceSchemaVersion
 
 
 def _cat_payload(cat_id: UUID, name: str = "Mochi") -> dict[str, object]:
@@ -109,11 +109,16 @@ def test_the_trace_captures_what_a_thumbs_down_needs(
     assert trace.corner is Corner.BEHAVIOR
     assert trace.answer_mode is not None, "which mode produced the answer"
     assert trace.prompt_version, "which prompt produced it"
+    assert trace.trace_schema_version is TraceSchemaVersion.V2
+    assert trace.deployment_version
     assert trace.model_calls, "which models were called"
     assert all(call.model for call in trace.model_calls)
     assert trace.latency.total_ms > 0
+    assert trace.latency.orchestration_ms is not None
+    assert trace.latency.request_total_ms is not None
+    assert trace.latency.request_total_ms >= trace.latency.orchestration_ms
     # Retrieval detail is the single most valuable diagnostic field.
-    assert trace.entries_at(RetrievalStage.HYBRID_CANDIDATES), "candidates recorded"
+    assert trace.entries_at(RetrievalStage.FUSED_CANDIDATES), "candidates recorded"
 
 
 def test_retrieval_is_recorded_per_stage_not_only_at_the_end(
@@ -130,9 +135,14 @@ def test_retrieval_is_recorded_per_stage_not_only_at_the_end(
         trace = await_sync(traces.get(UUID(payload["generation_id"])))
 
     assert trace is not None
-    candidates = trace.entries_at(RetrievalStage.HYBRID_CANDIDATES)
+    candidates = trace.entries_at(RetrievalStage.FUSED_CANDIDATES)
     final = trace.entries_at(RetrievalStage.FINAL_CONTEXT)
     assert candidates, "hybrid candidates must be recorded"
+    assert trace.entries_at(RetrievalStage.SEMANTIC_CANDIDATES)
+    assert trace.entries_at(RetrievalStage.LEXICAL_CANDIDATES)
+    assert trace.entries_at(RetrievalStage.RERANKED_CANDIDATES)
+    assert not trace.entries_at(RetrievalStage.HYBRID_CANDIDATES)
+    assert not trace.entries_at(RetrievalStage.POST_RERANK)
     # The final context is always a subset of what was retrieved; if it were
     # not, the trace would be describing an answer that saw unretrieved text.
     assert set(final).issubset(set(candidates))
@@ -438,7 +448,7 @@ def test_feedback_for_another_cats_generation_is_refused(
     assert response.json()["code"] == "CAT_SCOPE_MISMATCH"
 
 
-def test_feedback_survives_a_missing_trace_as_untraceable(
+def test_new_trace_linked_feedback_rejects_a_missing_trace(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """A failed or pruned trace must not also discard the user's rating."""
@@ -465,15 +475,28 @@ def test_feedback_survives_a_missing_trace_as_untraceable(
                 "reason": "did_not_answer",
             },
         )
-        assert response.status_code == 201, response.text
-        feedback = response.json()["feedback"]
-        export = client.get("/account/export").json()
+        assert response.status_code == 404, response.text
 
-    assert feedback["generation_id"] is None
-    assert any(
-        item["id"] == feedback["id"] and item["generation_id"] is None
-        for item in export["feedback"]
-    )
+
+def test_legacy_feedback_without_generation_id_remains_accepted(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("RUNTIME_MODE", "development")
+    cat_id = uuid4()
+    with TestClient(app) as client:
+        assert client.post("/cats", json=_cat_payload(cat_id)).status_code == 201
+        response = client.post(
+            "/feedback",
+            json={
+                "cat_id": str(cat_id),
+                "session_id": str(uuid4()),
+                "corner": "behavior",
+                "thumb": "down",
+                "reason": "did_not_answer",
+            },
+        )
+        assert response.status_code == 201, response.text
+        assert response.json()["feedback"]["generation_id"] is None
 
 
 def test_a_reason_on_positive_feedback_is_rejected() -> None:
